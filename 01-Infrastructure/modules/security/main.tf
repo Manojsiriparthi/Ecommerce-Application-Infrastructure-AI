@@ -152,7 +152,7 @@ resource "aws_secretsmanager_secret_version" "db_creds" {
     engine   = "postgres"
     port     = 5432
     # host is the RDS Proxy endpoint — set after Aurora + Proxy are created
-    # The 01-setup-databases.sh script updates this value after first apply
+    # The 02-setup-database.sh script updates this value after first apply
     # pods read host via JMESPath from this secret
     host     = var.db_proxy_endpoint
   })

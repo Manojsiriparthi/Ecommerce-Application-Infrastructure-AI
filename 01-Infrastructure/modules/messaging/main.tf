@@ -39,6 +39,19 @@ resource "aws_sns_topic" "pipeline_alerts" {
   }
 }
 
+# Read by the app services at startup (via IRSA) instead of a Kubernetes ConfigMap.
+resource "aws_ssm_parameter" "sns_topic_arn" {
+  name        = "/${var.project_name}/${var.environment}/sns/topic-arn"
+  type        = "String"
+  value       = aws_sns_topic.pipeline_alerts.arn
+  description = "SNS topic ARN read by app services at startup"
+
+  tags = {
+    Name        = "${var.project_name}-sns-topic-arn-param"
+    Environment = var.environment
+  }
+}
+
 # =============================================================================
 # SNS Topic Policy
 # =============================================================================

@@ -7,10 +7,10 @@
 //     1. Docker image had to be rebuilt every time the internal ALB DNS changed
 //     2. Jenkins pipeline needed to know the internal ALB DNS before building
 //
-// THE FIX — Next.js rewrites in next.config.js:
+// THE FIX — catch-all route handler in app/api/[...path]/route.ts:
 //   Browser calls: /api/users/register  (relative — no domain)
-//   Next.js server rewrites to: http://<internal-alb>/api/users/register
-//   INTERNAL_API_URL is set as a K8s env var from the ConfigMap at pod startup
+//   Route handler forwards to: http://<internal-alb>/api/users/register
+//   The internal ALB DNS is read from SSM Parameter Store via the pod's IRSA role
 //
 // RESULT:
 //   - Same Docker image works in ALL environments

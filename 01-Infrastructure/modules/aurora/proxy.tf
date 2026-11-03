@@ -94,7 +94,7 @@ resource "aws_ssm_parameter" "db_url" {
 }
 
 # ==============================================
-# Writer endpoint in SSM — used by 06-Scripts/01-setup-databases.sh
+# Writer endpoint in SSM — used by 06-Scripts/02-setup-database.sh
 # ==============================================
 # The setup script resolves the DB host for CREATE DATABASE + Prisma migrations.
 # It prefers `aws rds describe-db-clusters`, but this SSM param is a stable

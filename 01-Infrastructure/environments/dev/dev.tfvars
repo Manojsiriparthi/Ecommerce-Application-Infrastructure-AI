@@ -9,7 +9,7 @@
 #   terraform apply -var-file="dev.tfvars"
 #
 # OR use the wrapper script:
-#   ./06-Scripts/04-terraform-apply.sh dev ap-south-1
+#   ./06-Scripts/03-terraform.sh dev ap-south-1 apply
 #   (the script reads TF_VAR_* from environment — set them first)
 #
 # SENSITIVE VALUES — NOT in this file (set via TF_VAR_* environment variables):

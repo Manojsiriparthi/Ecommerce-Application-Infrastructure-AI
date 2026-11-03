@@ -10,7 +10,6 @@ kubernetes/
 ├── frontend/                   # Frontend Next.js application
 │   ├── deployment.yaml        # Frontend deployment
 │   ├── service.yaml           # Frontend service (LoadBalancer)
-│   ├── configmap.yaml         # Frontend configuration
 │   └── hpa.yaml              # Horizontal Pod Autoscaler
 ├── services/                   # Microservices
 │   ├── user-service/
@@ -127,7 +126,9 @@ kubectl port-forward -n ecommerce svc/postgres-service 5432:5432
 Update `kubernetes/db/postgres-secret.yaml` with secure credentials before deploying to production.
 
 ### Environment Variables
-- Frontend configuration: `kubernetes/frontend/configmap.yaml`
+- Non-sensitive config (Redis endpoint, SNS topic, SES sender, internal ALB DNS) is read from AWS SSM Parameter Store at `/pip-project-ecommerce/prod/...`
+- Secrets are read from AWS Secrets Manager at startup; no Kubernetes Secrets or ConfigMaps are used
+- Services and the frontend use IRSA through `ecommerce-services-sa`
 - Database config: `kubernetes/db/postgres-configmap.yaml`
 
 ### Resource Limits

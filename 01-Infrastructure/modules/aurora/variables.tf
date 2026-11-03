@@ -248,5 +248,5 @@ variable "dr_availability_zones" {
 # NOTE: DB/table creation is NO LONGER done in Terraform.
 # It was removed because the local-exec provisioner hung terraform apply.
 # Databases + tables are now created by the standalone script:
-#   ./06-Scripts/01-setup-databases.sh prod us-east-1
+#   ./06-Scripts/02-setup-database.sh prod us-east-1
 # Run it after terraform apply completes and before deploying the app.

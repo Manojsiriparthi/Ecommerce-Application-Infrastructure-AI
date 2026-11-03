@@ -1,0 +1,93 @@
+# ==============================================
+# Admin ALB target bindings (team-only, Cognito-protected ALB from Terraform)
+#
+# The admin ALB and its target groups are created by Terraform (modules/monitoring-access),
+# because Gateway API cannot attach Cognito. A TargetGroupBinding tells the AWS Load Balancer
+# Controller to register this Service's pod IPs into the Terraform-made target group.
+#
+# Placeholders __TG_ARN_<KEY>__ are rendered by 06-Scripts/04-deploy-app.sh from SSM
+# (/<project>/<env>/admin/tg-arn/<key>). serviceRef.port = the port the Service exposes.
+# ==============================================
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: argocd
+  namespace: argocd
+spec:
+  serviceRef:
+    name: argocd-server
+    port: 80
+  targetGroupARN: __TG_ARN_ARGOCD__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: grafana
+  namespace: monitoring
+spec:
+  serviceRef:
+    name: kube-prometheus-stack-grafana
+    port: 80
+  targetGroupARN: __TG_ARN_GRAFANA__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: prometheus
+  namespace: monitoring
+spec:
+  serviceRef:
+    name: kube-prometheus-stack-prometheus
+    port: 9090
+  targetGroupARN: __TG_ARN_PROMETHEUS__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: kibana
+  namespace: elk
+spec:
+  serviceRef:
+    name: kibana-kibana
+    port: 5601
+  targetGroupARN: __TG_ARN_KIBANA__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: kubecost
+  namespace: kubecost
+spec:
+  serviceRef:
+    name: kubecost-cost-analyzer
+    port: 9090
+  targetGroupARN: __TG_ARN_KUBECOST__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: goldilocks
+  namespace: goldilocks
+spec:
+  serviceRef:
+    name: goldilocks-dashboard
+    port: 80
+  targetGroupARN: __TG_ARN_GOLDILOCKS__
+  targetType: ip
+---
+apiVersion: elbv2.k8s.aws/v1beta1
+kind: TargetGroupBinding
+metadata:
+  name: kubeshark
+  namespace: kubeshark
+spec:
+  serviceRef:
+    name: kubeshark-front
+    port: 8899
+  targetGroupARN: __TG_ARN_KUBESHARK__
+  targetType: ip

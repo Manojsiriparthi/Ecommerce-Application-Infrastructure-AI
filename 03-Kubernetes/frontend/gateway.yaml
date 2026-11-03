@@ -1,0 +1,93 @@
+# ==============================================
+# Public frontend ALB — Gateway API
+# Traffic path: Internet → public ALB (this Gateway) → frontend pods
+#
+# Replaces the former frontend/ingress.yaml.
+# Subnet IDs are patched by 06-Scripts/04-deploy-app.sh from PUBLIC_SUBNET tags.
+# ==============================================
+apiVersion: gateway.k8s.aws/v1beta1
+kind: LoadBalancerConfiguration
+metadata:
+  name: frontend-lb-config
+  namespace: ecommerce
+spec:
+  scheme: internet-facing
+  loadBalancerSubnets:
+    - identifier: "<PUBLIC_SUBNET_ID_1>"
+    - identifier: "<PUBLIC_SUBNET_ID_2>"
+    - identifier: "<PUBLIC_SUBNET_ID_3>"
+  loadBalancerAttributes:
+    - key: idle_timeout.timeout_seconds
+      value: "60"
+    - key: routing.http2.enabled
+      value: "true"
+    - key: deletion_protection.enabled
+      value: "false"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: frontend-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: frontend-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "86400"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: frontend-gateway
+  namespace: ecommerce
+  labels:
+    app: frontend
+    tier: presentation
+spec:
+  gatewayClassName: alb-gateway
+  infrastructure:
+    parametersRef:
+      group: gateway.k8s.aws
+      kind: LoadBalancerConfiguration
+      name: frontend-lb-config
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: frontend-route
+  namespace: ecommerce
+  labels:
+    app: frontend
+    tier: presentation
+spec:
+  parentRefs:
+    - name: frontend-gateway
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: frontend-service
+          port: 80

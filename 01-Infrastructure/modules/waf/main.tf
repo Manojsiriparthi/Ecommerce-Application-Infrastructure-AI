@@ -13,7 +13,7 @@ resource "aws_s3_bucket" "logs" {
   # force_destroy=true allows terraform destroy to delete even non-empty buckets.
   # For prod this is acceptable because:
   #   1. Logs are already archived to Glacier after 90 days
-  #   2. The destroy script (02-deploy-app.sh) empties the bucket first anyway
+  #   2. The destroy script (04-deploy-app.sh) empties the bucket first anyway
   #   3. Keeping force_destroy=false caused destroy to fail with BucketNotEmpty
   force_destroy = true
 

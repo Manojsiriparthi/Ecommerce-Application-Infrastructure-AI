@@ -1,0 +1,244 @@
+# ==============================================
+# Internal backend ALB — Gateway API
+# Traffic path: frontend/other internal callers → internal ALB (this Gateway) → backend service pods
+#
+# Replaces the former services/ingress-internal.yaml.
+# Subnet IDs are patched by 06-Scripts/04-deploy-app.sh from PRIVATE_SUBNET tags.
+# ==============================================
+apiVersion: gateway.k8s.aws/v1beta1
+kind: LoadBalancerConfiguration
+metadata:
+  name: internal-lb-config
+  namespace: ecommerce
+spec:
+  scheme: internal
+  loadBalancerSubnets:
+    - identifier: "<PRIVATE_SUBNET_ID_1>"
+    - identifier: "<PRIVATE_SUBNET_ID_2>"
+    - identifier: "<PRIVATE_SUBNET_ID_3>"
+  loadBalancerAttributes:
+    - key: idle_timeout.timeout_seconds
+      value: "60"
+    - key: routing.http2.enabled
+      value: "true"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: user-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: user-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: product-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: product-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: cart-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: cart-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: order-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: order-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: payment-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: payment-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.k8s.aws/v1beta1
+kind: TargetGroupConfiguration
+metadata:
+  name: notification-tg-config
+  namespace: ecommerce
+spec:
+  targetReference:
+    name: notification-service
+  defaultConfiguration:
+    targetType: ip
+    healthCheckConfig:
+      healthCheckPath: /health
+      healthCheckIntervalSeconds: 15
+      healthCheckTimeoutSeconds: 5
+    targetGroupAttributes:
+      - key: stickiness.enabled
+        value: "true"
+      - key: stickiness.type
+        value: lb_cookie
+      - key: stickiness.lb_cookie.duration_seconds
+        value: "3600"
+      - key: deregistration_delay.timeout_seconds
+        value: "30"
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: services-internal-gateway
+  namespace: ecommerce
+  labels:
+    tier: backend
+spec:
+  gatewayClassName: alb-gateway
+  infrastructure:
+    parametersRef:
+      group: gateway.k8s.aws
+      kind: LoadBalancerConfiguration
+      name: internal-lb-config
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+      allowedRoutes:
+        namespaces:
+          from: Same
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: services-internal-route
+  namespace: ecommerce
+  labels:
+    tier: backend
+spec:
+  parentRefs:
+    - name: services-internal-gateway
+      sectionName: http
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/users
+      backendRefs:
+        - name: user-service
+          port: 4001
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/products
+      backendRefs:
+        - name: product-service
+          port: 4002
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/cart
+      backendRefs:
+        - name: cart-service
+          port: 4003
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/orders
+      backendRefs:
+        - name: order-service
+          port: 4004
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/payments
+      backendRefs:
+        - name: payment-service
+          port: 4005
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /internal/notifications
+      backendRefs:
+        - name: notification-service
+          port: 4006

@@ -22,14 +22,6 @@ spec:
     spec:
       serviceAccountName: ecommerce-services-sa
 
-      volumes:
-      - name: aws-secrets
-        csi:
-          driver: secrets-store.csi.k8s.io
-          readOnly: true
-          volumeAttributes:
-            secretProviderClass: "notification-service-secrets"
-
       containers:
       - name: notification-service
         image: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/pip-project-ecommerce/notification-service:latest
@@ -38,34 +30,17 @@ spec:
         - containerPort: 4006   # FIXED: was 3006
           name: http
 
-        volumeMounts:
-        - name: aws-secrets
-          mountPath: "/mnt/secrets"
-          readOnly: true
-
         env:
         - name: NODE_ENV
           value: "production"
         - name: PORT
           value: "4006"
         - name: AWS_REGION
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: aws_region
+          value: "ap-south-1"
 
-        # notification-service has no DB — it only calls SNS + SES
-        - name: SNS_TOPIC_ARN
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: sns_topic_arn
-
-        - name: SES_FROM_EMAIL
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: ses_from_email
+        # SSM prefix. notification-service has no DB — it loads SNS_TOPIC_ARN and SES_FROM_EMAIL from SSM.
+        - name: SECRETS_PREFIX
+          value: "/pip-project-ecommerce/prod"
 
         resources:
           requests:

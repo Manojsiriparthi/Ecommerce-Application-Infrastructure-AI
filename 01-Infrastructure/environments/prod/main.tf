@@ -138,6 +138,41 @@ module "eks_addons" {
   depends_on = [module.eks, module.iam_irsa]
 }
 
+module "observability_stack" {
+  source = "../../modules/observability-stack"
+
+  providers = {
+    aws        = aws
+    helm       = helm
+    kubernetes = kubernetes
+  }
+
+  project_name                       = "pip-project-ecommerce"
+  region                             = var.primary_region
+  vpc_id                             = module.networking.vpc_id
+  enable_prometheus_grafana          = var.enable_prometheus_grafana
+  enable_elk                         = var.enable_elk
+  enable_kubeshark                   = var.enable_kubeshark
+  grafana_admin_password             = var.grafana_admin_password
+  elk_elasticsearch_version          = var.elk_elasticsearch_version
+  alert_email                        = var.alert_email
+
+  depends_on = [module.eks, module.eks_addons, module.messaging]
+}
+
+# Team-only admin ALB (Argo CD, Grafana, Prometheus, Kibana) behind Cognito login.
+module "monitoring_access" {
+  source = "../../modules/monitoring-access"
+
+  project_name      = "pip-project-ecommerce"
+  environment       = var.environment
+  vpc_id            = module.networking.vpc_id
+  public_subnet_ids = module.networking.public_subnet_ids
+  team_emails       = var.admin_team_emails
+
+  depends_on = [module.networking]
+}
+
 module "compute" {
   count  = var.enable_compute ? 1 : 0
   source = "../../modules/compute"
@@ -189,7 +224,7 @@ module "aurora" {
   availability_zones = var.azs
 
   # DB/table creation removed from Terraform (was hanging apply via local-exec).
-  # Run ./06-Scripts/01-setup-databases.sh after apply instead.
+  # Run ./06-Scripts/02-setup-database.sh after apply instead.
 
   enable_global_db = var.enable_global_db
   primary_region   = var.primary_region

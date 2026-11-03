@@ -1,13 +1,8 @@
 /** @type {import('next').NextConfig} */
 
-// API proxying is handled by middleware.ts (NOT rewrites).
-// WHY: Next.js rewrites() are evaluated at BUILD TIME — the destination
-// URL is baked into .next/routes-manifest.json. INTERNAL_API_URL is only
-// available at runtime (K8s ConfigMap env var), so rewrites() always saw
-// undefined and fell back to http://localhost → ECONNREFUSED on login.
-//
-// middleware.ts reads process.env.INTERNAL_API_URL on EVERY REQUEST,
-// so it always picks up the live value injected by Kubernetes.
+// API proxying is handled by app/api/[...path]/route.ts (NOT rewrites).
+// rewrites() are evaluated at build time, but the internal ALB DNS is only
+// known at runtime, so the route handler reads it from SSM per pod.
 
 const nextConfig = {
   output: 'standalone',

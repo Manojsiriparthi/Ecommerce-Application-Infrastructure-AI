@@ -4,8 +4,8 @@
 // Returns which AWS region is currently serving this request. During a DR
 // failover demo, hit this endpoint (or watch it) to SEE traffic move from
 // us-east-1 to us-west-2 — the value comes from the AWS_REGION env var that
-// the Kubernetes deployment injects from the ecommerce-config ConfigMap
-// (key: aws_region), so each region's pods report their own region.
+// the Kubernetes deployment sets as a plain env value, so each region's pods
+// report their own region.
 //
 // Usage:
 //   curl https://pip-ecommerce.com/api/region

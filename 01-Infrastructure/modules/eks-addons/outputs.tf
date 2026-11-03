@@ -110,3 +110,8 @@ output "kubeshark_release_name" {
   description = "Kubeshark Helm release name (network traffic analysis). Empty when disabled."
   value       = var.enable_kubeshark ? helm_release.kubeshark[0].name : ""
 }
+
+output "argocd_release_name" {
+  description = "Argo CD Helm release name"
+  value       = module.argocd.release_name
+}

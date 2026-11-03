@@ -24,10 +24,8 @@ app.use(express.json());
 // source of truth; Redis just absorbs the hot reads.
 //
 // CONNECTION: host/port/auth come from env, injected by the K8s deployment:
-//   REDIS_HOST       <- ConfigMap ecommerce-config/redis_host
-//   REDIS_PORT       <- "6379"
-//   REDIS_AUTH_TOKEN <- Secret redis-secrets/auth_token (from Secrets Manager
-//                       via the Secrets Store CSI driver)
+//   REDIS_HOST / REDIS_PORT <- SSM Parameter Store (loaded at startup in index.ts)
+//   REDIS_AUTH_TOKEN        <- Secrets Manager (loaded at startup in index.ts)
 // TLS is enabled because ElastiCache is configured with in-transit encryption.
 //
 // RESILIENCE: if Redis is unreachable (e.g. cross-region during DR), we must

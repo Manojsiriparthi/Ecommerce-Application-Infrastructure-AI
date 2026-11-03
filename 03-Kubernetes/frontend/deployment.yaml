@@ -32,19 +32,11 @@ spec:
         - name: NODE_ENV
           value: "production"
         - name: AWS_REGION
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: aws_region
-        # INTERNAL_API_URL — read at pod startup from ConfigMap
-        # Next.js rewrites proxy /api/* to this URL server-side
-        # The browser never sees this URL — no build-time dependency
-        - name: INTERNAL_API_URL
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: internal_alb_dns
-              optional: true   # Falls back to localhost if not set (dev/local)
+          value: "ap-south-1"
+        # Internal ALB DNS is read from SSM at {SECRETS_PREFIX}/alb/internal-dns
+        # by the /api/* route handler. The browser never sees this URL.
+        - name: SECRETS_PREFIX
+          value: "/pip-project-ecommerce/prod"
         resources:
           requests:
             memory: "64Mi"

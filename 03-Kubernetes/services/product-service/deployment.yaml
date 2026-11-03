@@ -22,14 +22,6 @@ spec:
     spec:
       serviceAccountName: ecommerce-services-sa
 
-      volumes:
-      - name: aws-secrets
-        csi:
-          driver: secrets-store.csi.k8s.io
-          readOnly: true
-          volumeAttributes:
-            secretProviderClass: "product-service-secrets"
-
       containers:
       - name: product-service
         image: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/pip-project-ecommerce/product-service:latest
@@ -38,39 +30,17 @@ spec:
         - containerPort: 4002   # FIXED: was 3002
           name: http
 
-        volumeMounts:
-        - name: aws-secrets
-          mountPath: "/mnt/secrets"
-          readOnly: true
-
         env:
         - name: NODE_ENV
           value: "production"
         - name: PORT
           value: "4002"
         - name: AWS_REGION
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: aws_region
+          value: "ap-south-1"
 
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: product-db-url
-              key: database_url
-
-        - name: JWT_SECRET
-          valueFrom:
-            secretKeyRef:
-              name: app-secrets
-              key: jwt_secret
-
-        - name: SNS_TOPIC_ARN
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: sns_topic_arn
+        # SSM prefix. The app loads DATABASE_URL and SNS_TOPIC_ARN itself.
+        - name: SECRETS_PREFIX
+          value: "/pip-project-ecommerce/prod"
 
         resources:
           requests:

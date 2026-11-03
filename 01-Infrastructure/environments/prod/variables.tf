@@ -152,6 +152,43 @@ variable "domain_name" {
   default     = ""
 }
 
+variable "admin_team_emails" {
+  description = "Emails of team members allowed to log in to the Argo CD / Grafana / Prometheus / Kibana ALB. Each gets a Cognito account with MFA."
+  type        = list(string)
+  default     = []
+}
+
+variable "enable_prometheus_grafana" {
+  description = "Install the Prometheus/Grafana/Alertmanager stack in production EKS."
+  type        = bool
+  default     = true
+}
+
+variable "enable_elk" {
+  description = "Install Elasticsearch, Kibana, and Fluent Bit in production EKS."
+  type        = bool
+  default     = true
+}
+
+variable "enable_kubeshark" {
+  description = "Install Kubeshark for optional network debugging."
+  type        = bool
+  default     = false
+}
+
+variable "elk_elasticsearch_version" {
+  description = "Pinned Elastic chart version for Elasticsearch and Kibana."
+  type        = string
+  default     = "8.15.0"
+}
+
+variable "grafana_admin_password" {
+  description = "Grafana admin password. Override with TF_VAR_grafana_admin_password before production apply."
+  type        = string
+  sensitive   = true
+  default     = "admin"
+}
+
 variable "alb_dns_name" {
   description = <<-EOT
     DNS name of the production external ALB.
@@ -229,7 +266,7 @@ variable "enable_compute" {
 }
 
 # force_db_setup variable removed — DB/table creation no longer in Terraform.
-# Use ./06-Scripts/01-setup-databases.sh instead.
+# Use ./06-Scripts/02-setup-database.sh instead.
 
 variable "dr_alb_dns_name" {
   description = <<-EOT

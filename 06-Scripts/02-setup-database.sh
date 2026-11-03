@@ -643,7 +643,7 @@ spec:
         echo "  RESULT: All databases and tables are present ✓"
       else
         echo "  RESULT: Some databases/tables are MISSING ✗"
-        echo "  Re-run: ./06-Scripts/01-setup-databases.sh"
+        echo "  Re-run: ./06-Scripts/02-setup-database.sh"
       fi
       echo "══════════════════════════════════════════════════"
       echo ""

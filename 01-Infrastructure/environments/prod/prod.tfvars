@@ -9,7 +9,7 @@
 #   terraform apply -var-file="prod.tfvars"
 #
 # OR use the wrapper script:
-#   ./06-Scripts/04-terraform-apply.sh prod us-east-1
+#   ./06-Scripts/03-terraform.sh prod us-east-1 apply
 #   (set TF_VAR_* first — the script reads them from environment)
 #
 # SENSITIVE VALUES — NOT in this file (set via TF_VAR_* environment variables):
@@ -123,6 +123,14 @@ redis_node_type = "cache.r6g.large"
 # Example: domain_name = "ecommerce-pip.com"
 domain_name  = ""
 alb_dns_name = ""
+
+# ── Monitoring stack ─────────────────────────────────────────────────────────
+# Team members who get a Cognito login (with MFA) for the admin ALB.
+# Replace with real team emails before apply.
+admin_team_emails         = ["replace-me@example.com"]
+enable_prometheus_grafana = true
+enable_elk                = true
+enable_kubeshark          = false
 
 # ALB auto-discovery from Kubernetes Ingress (set to true after first apply
 # when the app + Ingress are live — follows rebuilt ALBs automatically)

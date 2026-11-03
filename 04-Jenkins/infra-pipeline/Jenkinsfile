@@ -16,7 +16,7 @@
 //  │                                using terraform outputs + SSM values       │
 //  │  9.  Commit Patched Files      push to infra-applied/<env> branch        │
 //  │  10. Update Kubeconfig         aws eks update-kubeconfig                 │
-//  │  11. Bootstrap ArgoCD          run install-argocd.sh (idempotent)        │
+//  │  11. Register ArgoCD app        apply Project + Application manifests    │
 //  │  12. Deploy to Dev EKS         kubectl apply all K8s manifests           │
 //  │                                wait for all Deployments rollout          │
 //  │                                wait for ALB Ingresses to get DNS         │
@@ -30,7 +30,7 @@
 //
 //  ┌── PROD APPLY (TF_ACTION=apply, ENVIRONMENT=prod) ──────────────────────┐
 //  │  Same stages 1-10, then:                                                │
-//  │  11. Bootstrap ArgoCD on prod cluster                                   │
+//  │  11. Register ArgoCD app on prod cluster                                │
 //  │  12. Route53 second apply (fill alb_dns_name)                           │
 //  │  NOTE: No smoke tests on prod — same images already proven on dev.      │
 //  │        ArgoCD deploys after the CI PR is approved and merged to main.   │
@@ -156,10 +156,9 @@ STORED IN: Secrets Manager → pip-project-ecommerce/.../redis/auth-token'''
 
         string(
             name: 'DOMAIN_NAME',
-            defaultValue: 'ecommerce-pip.com',
-            description: '''Root domain for Route53 + ACM.
-Must be registered (Route53 Domains or another registrar).
-Terraform creates the hosted zone, cert, and A-records automatically.'''
+            defaultValue: '',
+            description: '''OPTIONAL. Leave empty to skip Route53 + ACM (app is served on the raw ALB DNS over HTTP).
+Set a registered root domain to have Terraform create the hosted zone, cert, and A-records.'''
         )
     }
 
@@ -171,10 +170,9 @@ Terraform creates the hosted zone, cert, and A-records automatically.'''
         TF_DIR_DEV      = '01-Infrastructure/environments/dev'
         TF_DIR_PROD     = '01-Infrastructure/environments/prod'
 
-        K8S_FRONTEND_INGRESS = '03-Kubernetes/frontend/ingress.yaml'
-        K8S_INTERNAL_INGRESS = '03-Kubernetes/services/ingress-internal.yaml'
-        K8S_CONFIGMAP        = '03-Kubernetes/secrets/configmap-app.yaml'
-        K8S_ARGOCD_INSTALL   = '03-Kubernetes/argocd/install-argocd.sh'
+        K8S_FRONTEND_INGRESS = '03-Kubernetes/frontend/gateway.yaml'
+        K8S_INTERNAL_INGRESS = '03-Kubernetes/services/gateway-internal.yaml'
+        K8S_CONFIGMAP        = '03-Kubernetes/platform/configmap-app.yaml'
         SMOKE_SCRIPT         = '04-Jenkins/ci-pipeline/smoke-tests.sh'
 
         TF_LOG           = 'WARN'
@@ -226,8 +224,8 @@ Terraform creates the hosted zone, cert, and A-records automatically.'''
                             }
                         }
                     }
-                    if (params.TF_ACTION == 'apply' && !params.DOMAIN_NAME?.trim()) {
-                        error("DOMAIN_NAME is required for apply")
+                    if (!params.DOMAIN_NAME?.trim()) {
+                        echo "ℹ️  DOMAIN_NAME empty — Route53 + ACM skipped, ALB DNS will be used."
                     }
                     echo "✅ Parameters valid"
                 }
@@ -426,7 +424,8 @@ Review the plan then approve in Jenkins (30 min timeout).
                         WAF_ARN=$(ssm "/${PROJECT}/${ENV}/waf/web-acl-arn")
                         LOGS_BUCKET=$(ssm "/${PROJECT}/${ENV}/s3/logs-bucket-name")
                         REDIS_HOST=$(ssm "/${PROJECT}/${ENV}/redis/primary-endpoint")
-                        ACM_CERT_ARN=$(ssm "/${PROJECT}/${ENV}/acm/certificate-arn")
+                        # Absent when DOMAIN_NAME is empty (no ACM cert created)
+                        ACM_CERT_ARN=$(ssm "/${PROJECT}/${ENV}/acm/certificate-arn" 2>/dev/null || echo "")
                         SNS_ARN=$(ssm "/${PROJECT}/${ENV}/sns/topic-arn" 2>/dev/null || echo "")
 
                         # ── Subnet IDs ────────────────────────────────────────────
@@ -458,20 +457,15 @@ Review the plan then approve in Jenkins (30 min timeout).
                         echo "Public subnets: ${PUB_IDS}"
                         echo "Private subs  : ${PRIV_IDS}"
 
-                        # ── External ALB Ingress ─────────────────────────────────
-                        sed -i "s|<WAF_WEBACL_ARN>|${WAF_ARN}|g"       "${K8S_FRONTEND_INGRESS}"
-                        sed -i "s|<ACM_CERT_ARN>|${ACM_CERT_ARN}|g"    "${K8S_FRONTEND_INGRESS}"
-                        sed -i "s|<LOGS_BUCKET_NAME>|${LOGS_BUCKET}|g" "${K8S_FRONTEND_INGRESS}"
-                        sed -i "s|yourdomain\\.com|${DOMAIN_NAME}|g"   "${K8S_FRONTEND_INGRESS}"
+                        # ── External ALB Gateway ─────────────────────────────────
                         sed -i "s|<PUBLIC_SUBNET_ID_1>|${PUB1}|g"      "${K8S_FRONTEND_INGRESS}"
                         sed -i "s|<PUBLIC_SUBNET_ID_2>|${PUB2}|g"      "${K8S_FRONTEND_INGRESS}"
                         sed -i "s|<PUBLIC_SUBNET_ID_3>|${PUB3}|g"      "${K8S_FRONTEND_INGRESS}"
 
-                        # ── Internal ALB Ingress ─────────────────────────────────
+                        # ── Internal ALB Gateway ─────────────────────────────────
                         sed -i "s|<PRIVATE_SUBNET_ID_1>|${PRIV1}|g"    "${K8S_INTERNAL_INGRESS}"
                         sed -i "s|<PRIVATE_SUBNET_ID_2>|${PRIV2}|g"    "${K8S_INTERNAL_INGRESS}"
                         sed -i "s|<PRIVATE_SUBNET_ID_3>|${PRIV3}|g"    "${K8S_INTERNAL_INGRESS}"
-                        sed -i "s|<LOGS_BUCKET_NAME>|${LOGS_BUCKET}|g" "${K8S_INTERNAL_INGRESS}"
 
                         # ── App ConfigMap ────────────────────────────────────────
                         sed -i "s|<REDIS_PRIMARY_ENDPOINT>|${REDIS_HOST}|g"    "${K8S_CONFIGMAP}"
@@ -549,20 +543,24 @@ Replaced: WAF ARN, ACM cert ARN, subnet IDs, logs bucket,
         }
 
         // =====================================================================
-        // STAGE 12 — BOOTSTRAP ARGOCD (idempotent)
-        // Runs install-argocd.sh which uses `helm upgrade --install`
-        // so it is safe to run on every apply — if ArgoCD is already
-        // installed it updates it to the pinned version, otherwise installs.
+        // STAGE 12 — REGISTER ARGOCD APPLICATION
+        // The Argo CD Helm release is installed by the eks-addons Terraform module.
         // =====================================================================
-        stage('Bootstrap ArgoCD') {
+        stage('Register ArgoCD Application') {
             when { expression { params.TF_ACTION == 'apply' } }
             steps {
                 withAWS(credentials: 'aws-credentials', region: env.AWS_REGION) {
                     sh '''
-                        echo "🎯 Bootstrapping ArgoCD on ${ENVIRONMENT} cluster..."
-                        chmod +x "${K8S_ARGOCD_INSTALL}"
-                        bash "${K8S_ARGOCD_INSTALL}"
-                        echo "✅ ArgoCD ready."
+                        set -euo pipefail
+                        echo "Registering Argo CD Project and Application..."
+                        kubectl wait --for=condition=Established --timeout=180s \\
+                            crd/appprojects.argoproj.io crd/applications.argoproj.io
+                        kubectl apply -f 03-Kubernetes/argocd/project.yaml
+                        kubectl apply -f 03-Kubernetes/argocd/ecommerce-app.yaml
+                        kubectl rollout status deployment/argocd-server \\
+                            --namespace argocd --timeout=600s
+                        echo "Argo CD is ready. Initial password command:"
+                        echo "kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 --decode; echo"
                     '''
                 }
             }
@@ -587,7 +585,7 @@ Replaced: WAF ARN, ACM cert ARN, subnet IDs, logs bucket,
                         kubectl apply -f 03-Kubernetes/namespace.yaml
 
                         # Secrets and config first (pods need these to start)
-                        kubectl apply -f 03-Kubernetes/secrets/
+                        kubectl apply -f 03-Kubernetes/platform/
 
                         # Backend services
                         kubectl apply -f 03-Kubernetes/services/ --recursive
@@ -759,19 +757,19 @@ Replaced: WAF ARN, ACM cert ARN, subnet IDs, logs bucket,
                             sh '''
                                 set -euo pipefail
 
-                                echo "🔍 Reading ALB DNS from Ingress status..."
+                                echo "🔍 Reading ALB DNS from Gateway status..."
 
-                                ALB_DNS=$(kubectl get ingress frontend-external-ingress \
+                                ALB_DNS=$(kubectl get gateway frontend-gateway \
                                     -n ecommerce \
-                                    -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' \
+                                    -o jsonpath='{.status.addresses[0].value}' \
                                     2>/dev/null || echo "")
 
                                 if [ -z "${ALB_DNS}" ]; then
                                     echo "⚠️  ALB not yet provisioned — waiting up to 5 minutes..."
                                     for i in $(seq 1 30); do
-                                        ALB_DNS=$(kubectl get ingress frontend-external-ingress \
+                                        ALB_DNS=$(kubectl get gateway frontend-gateway \
                                             -n ecommerce \
-                                            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' \
+                                            -o jsonpath='{.status.addresses[0].value}' \
                                             2>/dev/null || echo "")
                                         [ -n "${ALB_DNS}" ] && break
                                         echo "  Attempt $i/30: ALB not ready yet..."
@@ -794,6 +792,12 @@ Replaced: WAF ARN, ACM cert ARN, subnet IDs, logs bucket,
                                     --type String \
                                     --overwrite \
                                     --region "${AWS_REGION}"
+
+                                if [ -z "${DOMAIN_NAME}" ]; then
+                                    echo "ℹ️  No domain configured — skipping Route53 A-records."
+                                    echo "   App URL: http://${ALB_DNS}"
+                                    exit 0
+                                fi
 
                                 echo "🌐 Running targeted terraform apply to create Route53 A-records..."
                                 terraform apply \

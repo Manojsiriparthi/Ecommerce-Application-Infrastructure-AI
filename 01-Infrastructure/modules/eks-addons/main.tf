@@ -696,7 +696,7 @@ resource "helm_release" "falcosidekick" {
 # USAGE:
 #   1. Label a namespace to enable Goldilocks:
 #        kubectl label namespace ecommerce goldilocks.fairwinds.com/enabled=true
-#   2. Open the Goldilocks dashboard (exposed via 08-Monitoring ALB)
+#   2. Open the Goldilocks dashboard (exposed via the observability ALB)
 #   3. See: "user-service: 200m CPU → recommended 50m CPU (save 75%)"
 #
 # INFRA vs APP:
@@ -716,7 +716,7 @@ resource "helm_release" "goldilocks" {
   atomic           = true
   timeout          = 300
 
-  # Dashboard service — ClusterIP (exposed via Gateway API in 08-Monitoring)
+  # Dashboard service — ClusterIP (exposed via the observability Gateway API)
   set { name  = "dashboard.service.type", value = "ClusterIP" }
 
   # Resource limits
@@ -803,7 +803,7 @@ resource "helm_release" "descheduler" {
 #   CPU/memory and how much that costs in dollars.
 #
 # DASHBOARD:
-#   Exposed via 08-Monitoring ALB at /kubecost/*
+#   Exposed via the observability ALB at /kubecost/*
 #   Shows real-time cost allocation, efficiency score, savings recommendations.
 #
 # INFRA vs APP:
@@ -829,7 +829,7 @@ resource "helm_release" "kubecost" {
   # Free tier — no license key needed for basic cost allocation
   set { name  = "kubecostProductConfigslicenseKey", value = "" }
 
-  # Service type ClusterIP — exposed via Gateway API in 08-Monitoring
+  # Service type ClusterIP — exposed via the observability Gateway API
   set { name  = "service.type", value = "ClusterIP" }
 
   # Persistent storage for cost history
@@ -1097,5 +1097,14 @@ resource "kubernetes_manifest" "pod_security_restricted" {
       }
     }
   }
+  depends_on = [helm_release.lb_controller]
+}
+
+# Argo CD is a cluster add-on. Existing shell-installed releases must be
+# imported into this environment's Terraform state once before the next apply:
+# terraform import module.eks_addons.module.argocd.helm_release.argocd argocd/argocd
+module "argocd" {
+  source = "../argocd"
+
   depends_on = [helm_release.lb_controller]
 }

@@ -24,24 +24,9 @@ spec:
         secret-hash: "v1"
     spec:
       # IRSA — this ServiceAccount is annotated with the IAM role ARN that allows
-      # Secrets Manager + SSM Parameter Store access via IRSA (no node-level IAM).
+      # SSM Parameter Store reads (no node-level IAM, no static keys).
+      # The app reads its own secrets from AWS at startup, so no Kubernetes Secret or volume is needed.
       serviceAccountName: ecommerce-services-sa
-
-      volumes:
-      # ==============================================
-      # Secrets Store CSI Driver volume
-      # Mounts secrets from AWS Secrets Manager as files.
-      # WHY FILES NOT ENV VARS:
-      #  - Env vars are visible in `kubectl describe pod`, CI logs, crash dumps.
-      #  - File mounts are only readable by the process, auto-refreshed on rotation.
-      #  - This is the AWS-recommended pattern for EKS secrets.
-      # ==============================================
-      - name: aws-secrets
-        csi:
-          driver: secrets-store.csi.k8s.io
-          readOnly: true
-          volumeAttributes:
-            secretProviderClass: "user-service-secrets"
 
       containers:
       - name: user-service
@@ -51,11 +36,6 @@ spec:
         - containerPort: 4001   # FIXED: was 3001
           name: http
 
-        volumeMounts:
-        - name: aws-secrets
-          mountPath: "/mnt/secrets"
-          readOnly: true
-
         env:
         # Non-sensitive config — sourced from ConfigMap / plain values
         - name: NODE_ENV
@@ -63,41 +43,14 @@ spec:
         - name: PORT
           value: "4001"
         - name: AWS_REGION
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: aws_region
+          value: "ap-south-1"
 
-        # Sensitive — DATABASE_URL is built from the secret file at startup.
-        # The app reads /mnt/secrets/db-host, /mnt/secrets/db-user, etc.
-        # and constructs the Prisma DATABASE_URL. This avoids any secret in env vars.
-        # Alternatively use the DATABASE_URL directly from the secret file:
-        - name: DATABASE_URL
-          valueFrom:
-            secretKeyRef:
-              name: user-db-url   # synced from Secrets Manager by SecretProviderClass
-              key: database_url
+        # SSM parameter prefix. The app loads DATABASE_URL, JWT_SECRET and INTERNAL_SERVICE_KEY
+        # from <prefix>/db/user-url, <prefix>/app/jwt-secret, <prefix>/app/internal-service-key.
+        # Change this per environment (for example, a different environment name in the path).
+        - name: SECRETS_PREFIX
+          value: "/pip-project-ecommerce/prod"
 
-        # JWT secret — synced K8s secret from Secrets Manager
-        - name: JWT_SECRET
-          valueFrom:
-            secretKeyRef:
-              name: app-secrets
-              key: jwt_secret
-
-        # Internal service key for /internal/* endpoints
-        - name: INTERNAL_SERVICE_KEY
-          valueFrom:
-            secretKeyRef:
-              name: app-secrets
-              key: internal_service_key
-
-        # SNS topic ARN — non-sensitive config, from SSM via ConfigMap
-        - name: SNS_TOPIC_ARN
-          valueFrom:
-            configMapKeyRef:
-              name: ecommerce-config
-              key: sns_topic_arn
 
         resources:
           requests:

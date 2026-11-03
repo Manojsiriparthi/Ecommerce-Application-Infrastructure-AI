@@ -71,10 +71,16 @@ spec:
       kind: ConfigMap
     - group: "networking.k8s.io"
       kind: Ingress
+    - group: "gateway.networking.k8s.io"
+      kind: Gateway
+    - group: "gateway.networking.k8s.io"
+      kind: HTTPRoute
+    - group: "gateway.k8s.aws"
+      kind: LoadBalancerConfiguration
+    - group: "gateway.k8s.aws"
+      kind: TargetGroupConfiguration
     - group: "autoscaling"
       kind: HorizontalPodAutoscaler
-    - group: "secrets-store.csi.x-k8s.io"
-      kind: SecretProviderClass
     - group: ""
       kind: ServiceAccount
 
