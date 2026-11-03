@@ -27,9 +27,12 @@
 #   All DB operations run as pods INSIDE EKS (same VPC as Aurora).
 #
 # USAGE:
-#   chmod +x 06-Scripts/01-setup-databases.sh
-#   ./06-Scripts/01-setup-databases.sh dev ap-south-1
-#   ./06-Scripts/01-setup-databases.sh prod us-east-1
+#   chmod +x 06-Scripts/02-setup-database.sh
+#   ./06-Scripts/02-setup-database.sh dev ap-south-1            # create DBs, run migrations, seed
+#   ./06-Scripts/02-setup-database.sh prod us-east-1            # same, prod
+#   ./06-Scripts/02-setup-database.sh prod us-east-1 global     # one-time: convert primary Aurora
+#                                                               # into a global DB with a DR reader
+#                                                               # in DR_REGION (in-place, no data loss)
 # =============================================================================
 
 set -euo pipefail
@@ -46,7 +49,194 @@ header()  { echo -e "\n${BOLD}══ $1 ══${NC}"; }
 # ── Arguments ─────────────────────────────────────────────────────────────────
 ENV="${1:-dev}"
 REGION="${2:-ap-south-1}"
+MODE="${3:-setup}"
 PROJECT="pip-project-ecommerce"
+
+[[ "$MODE" == "setup" || "$MODE" == "global" ]] || fail "Mode must be 'setup' or 'global'"
+
+if [[ "$MODE" == "global" ]]; then
+  PRIMARY_REGION="$REGION"
+  DR_REGION="${DR_REGION:-us-west-2}"
+  GLOBAL_ID="${PROJECT}-global-db"
+  PRIMARY_CLUSTER="${PROJECT}-cluster"
+  DR_CLUSTER="${PROJECT}-cluster-dr"
+  ENGINE_VERSION="17.9"
+  INSTANCE_CLASS="db.r6g.large"
+  DB_USER="pipadmin"
+  ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+  enable_global_db() {
+    header "Enable Aurora Global Database (in-place, no data loss)"
+
+    # ── Step 1: Verify primary is available ─────────────────────────────────
+    info "Checking primary cluster status..."
+    local STATUS PRIMARY_ARN EXISTING_GLOBAL DR_SUBNET_GROUP DR_SG DR_KMS EXISTING_DR
+    local EXISTING_INST DS DR_ENDPOINT DB_PASS ENC_PASS SVC GS KMS_ARG i
+    STATUS=$(aws rds describe-db-clusters \
+      --db-cluster-identifier "$PRIMARY_CLUSTER" \
+      --region "$PRIMARY_REGION" \
+      --query "DBClusters[0].Status" --output text 2>/dev/null || echo "")
+    [[ "$STATUS" != "available" ]] && fail "Primary cluster not available (status: $STATUS)"
+    success "Primary cluster available"
+
+    PRIMARY_ARN=$(aws rds describe-db-clusters \
+      --db-cluster-identifier "$PRIMARY_CLUSTER" \
+      --region "$PRIMARY_REGION" \
+      --query "DBClusters[0].DBClusterArn" --output text)
+    info "Primary ARN: $PRIMARY_ARN"
+
+    # ── Step 2: Create Global Database wrapping the existing primary ─────────
+    EXISTING_GLOBAL=$(aws rds describe-global-clusters \
+      --global-cluster-identifier "$GLOBAL_ID" \
+      --region "$PRIMARY_REGION" \
+      --query "GlobalClusters[0].GlobalClusterIdentifier" --output text 2>/dev/null || echo "")
+
+    if [[ "$EXISTING_GLOBAL" == "$GLOBAL_ID" ]]; then
+      warn "Global cluster $GLOBAL_ID already exists, skipping create"
+    else
+      info "Creating Global Database from existing primary (in-place)..."
+      aws rds create-global-cluster \
+        --global-cluster-identifier "$GLOBAL_ID" \
+        --source-db-cluster-identifier "$PRIMARY_ARN" \
+        --region "$PRIMARY_REGION" >/dev/null \
+        || fail "create-global-cluster failed"
+      success "Global cluster created, primary attached in-place"
+
+      info "Waiting for global cluster to be available..."
+      for i in $(seq 1 30); do
+        GS=$(aws rds describe-global-clusters \
+          --global-cluster-identifier "$GLOBAL_ID" \
+          --region "$PRIMARY_REGION" \
+          --query "GlobalClusters[0].Status" --output text 2>/dev/null || echo "")
+        [[ "$GS" == "available" ]] && break
+        echo "  [$i/30] status=$GS ..."; sleep 20
+      done
+      success "Global cluster available"
+    fi
+
+    # ── Step 3: DR networking (subnet group + SG + KMS) ──────────────────────
+    info "Looking up DR DB subnet group + security group..."
+    DR_SUBNET_GROUP=$(aws rds describe-db-subnet-groups \
+      --region "$DR_REGION" \
+      --query "DBSubnetGroups[?contains(DBSubnetGroupName,'${PROJECT}')].DBSubnetGroupName | [0]" \
+      --output text 2>/dev/null | tr -d '"' || echo "")
+    [[ -z "$DR_SUBNET_GROUP" || "$DR_SUBNET_GROUP" == "None" ]] && \
+      fail "DR DB subnet group not found. Run terraform apply for networking_dr first."
+
+    DR_SG=$(aws ec2 describe-security-groups \
+      --region "$DR_REGION" \
+      --filters "Name=group-name,Values=${PROJECT}-aurora-sg" \
+      --query "SecurityGroups[0].GroupId" --output text 2>/dev/null || echo "")
+    [[ -z "$DR_SG" || "$DR_SG" == "None" ]] && fail "DR Aurora SG not found."
+
+    # DR KMS key (created by terraform aws_kms_key.dr_aurora)
+    DR_KMS=$(aws kms describe-key \
+      --key-id "alias/${PROJECT}-aurora-dr" \
+      --region "$DR_REGION" \
+      --query "KeyMetadata.Arn" --output text 2>/dev/null || echo "")
+
+    info "DR subnet group: $DR_SUBNET_GROUP"
+    info "DR SG: $DR_SG"
+    info "DR KMS: ${DR_KMS:-<will use default>}"
+
+    # ── Step 4: Create secondary cluster in DR region ────────────────────────
+    EXISTING_DR=$(aws rds describe-db-clusters \
+      --db-cluster-identifier "$DR_CLUSTER" \
+      --region "$DR_REGION" \
+      --query "DBClusters[0].DBClusterIdentifier" --output text 2>/dev/null || echo "")
+
+    if [[ "$EXISTING_DR" == "$DR_CLUSTER" ]]; then
+      warn "DR cluster $DR_CLUSTER already exists, skipping create"
+    else
+      info "Creating DR secondary cluster (joins global cluster)..."
+      # A secondary in a global cluster inherits master credentials from the
+      # primary, so no username/password is passed here.
+      KMS_ARG=""
+      [[ -n "$DR_KMS" && "$DR_KMS" != "None" ]] && KMS_ARG="--kms-key-id $DR_KMS"
+
+      aws rds create-db-cluster \
+        --db-cluster-identifier "$DR_CLUSTER" \
+        --engine aurora-postgresql \
+        --engine-version "$ENGINE_VERSION" \
+        --global-cluster-identifier "$GLOBAL_ID" \
+        --db-subnet-group-name "$DR_SUBNET_GROUP" \
+        --vpc-security-group-ids "$DR_SG" \
+        --storage-encrypted $KMS_ARG \
+        --region "$DR_REGION" >/dev/null \
+        || fail "create-db-cluster (secondary) failed"
+      success "DR secondary cluster created"
+    fi
+
+    # ── Step 5: Reader instance in the secondary ─────────────────────────────
+    EXISTING_INST=$(aws rds describe-db-instances \
+      --region "$DR_REGION" \
+      --query "DBInstances[?DBClusterIdentifier=='${DR_CLUSTER}'].DBInstanceIdentifier | [0]" \
+      --output text 2>/dev/null || echo "")
+
+    if [[ -n "$EXISTING_INST" && "$EXISTING_INST" != "None" ]]; then
+      warn "DR reader instance already exists ($EXISTING_INST), skipping"
+    else
+      info "Adding reader instance to DR secondary..."
+      aws rds create-db-instance \
+        --db-instance-identifier "${DR_CLUSTER}-reader-1" \
+        --db-cluster-identifier "$DR_CLUSTER" \
+        --engine aurora-postgresql \
+        --db-instance-class "$INSTANCE_CLASS" \
+        --region "$DR_REGION" >/dev/null \
+        && success "DR reader instance creating (takes ~10 min)" \
+        || warn "create-db-instance failed, check manually"
+    fi
+
+    # ── Step 6: Wait for DR cluster, then store DR DATABASE_URLs in SSM ──────
+    info "Waiting for DR cluster to be available (~10 min)..."
+    for i in $(seq 1 40); do
+      DS=$(aws rds describe-db-clusters \
+        --db-cluster-identifier "$DR_CLUSTER" \
+        --region "$DR_REGION" \
+        --query "DBClusters[0].Status" --output text 2>/dev/null || echo "")
+      [[ "$DS" == "available" ]] && break
+      echo "  [$i/40] DR status=$DS ..."; sleep 30
+    done
+
+    DR_ENDPOINT=$(aws rds describe-db-clusters \
+      --db-cluster-identifier "$DR_CLUSTER" \
+      --region "$DR_REGION" \
+      --query "DBClusters[0].Endpoint" --output text 2>/dev/null || echo "")
+
+    if [[ -n "$DR_ENDPOINT" && "$DR_ENDPOINT" != "None" ]]; then
+      success "DR cluster endpoint: $DR_ENDPOINT"
+
+      DB_PASS=$(aws secretsmanager get-secret-value \
+        --secret-id "${PROJECT}-db-credentials" \
+        --region "$PRIMARY_REGION" \
+        --query SecretString --output text | python3 -c "import sys,json;print(json.load(sys.stdin)['password'])")
+      ENC_PASS=$(DB_PASS="$DB_PASS" python3 -c "import urllib.parse,os; print(urllib.parse.quote(os.environ['DB_PASS'], safe=''))")
+
+      info "Storing DR DATABASE_URLs in $DR_REGION SSM..."
+      for SVC in user product cart order payment; do
+        aws ssm put-parameter \
+          --region "$DR_REGION" \
+          --name "/${PROJECT}/${ENV}/db/${SVC}-url" \
+          --value "postgresql://${DB_USER}:${ENC_PASS}@${DR_ENDPOINT}:5432/${SVC}_db?sslmode=require" \
+          --type SecureString --overwrite >/dev/null \
+          && info "  stored: ${SVC}-url" || warn "  failed: ${SVC}-url"
+      done
+      success "DR DATABASE_URLs stored"
+    else
+      warn "DR endpoint not ready yet. Re-run this mode or store SSM URLs manually later."
+    fi
+
+    echo ""
+    success "Global Database setup complete"
+    echo "  Global cluster: $GLOBAL_ID"
+    echo "  Primary:        $PRIMARY_CLUSTER ($PRIMARY_REGION, writable)"
+    echo "  Secondary:      $DR_CLUSTER ($DR_REGION, read-only replica)"
+    echo "  Replication lag: aws rds describe-global-clusters --global-cluster-identifier $GLOBAL_ID --region $PRIMARY_REGION"
+  }
+
+  enable_global_db
+  exit 0
+fi
 
 echo -e "${BOLD}${GREEN}"
 echo "  ╔══════════════════════════════════════════╗"
@@ -74,13 +264,12 @@ aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$REGION" 2>/dev/null 
   aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$REGION"
 
 NODES=$(kubectl get nodes --no-headers 2>/dev/null | grep -c Ready || echo 0)
-[[ "$NODES" -eq 0 ]] && fail "No Ready nodes found. Is the EKS cluster up? Run 04-terraform-apply.sh first."
+[[ "$NODES" -eq 0 ]] && fail "No Ready nodes found. Is the EKS cluster up? Run 03-terraform.sh first."
 success "kubectl connected — $NODES node(s) Ready"
 
-# Ensure namespace + SecretProviderClasses are in place
+# Ensure namespace + service account are in place
 kubectl apply -f "$REPO_ROOT/03-Kubernetes/namespace.yaml" 2>/dev/null || true
-kubectl apply -f "$REPO_ROOT/03-Kubernetes/secrets/serviceaccount.yaml" 2>/dev/null || true
-kubectl apply -f "$REPO_ROOT/03-Kubernetes/secrets/secretproviderclass-db.yaml" 2>/dev/null || true
+kubectl apply -f "$REPO_ROOT/03-Kubernetes/platform/serviceaccount.yaml" 2>/dev/null || true
 
 # ── Step 2: Read DB endpoint from AWS (for the create-databases pod) ──────────
 header "Step 2: Fetching DB endpoint from AWS"
@@ -212,35 +401,34 @@ header "Step 4: Running Prisma migrations (creates all tables)"
 #     `prisma db push` syncs the schema directly, creating all tables.
 #     Once you're in production with real data, switch to `migrate deploy`
 #     and generate migrations with `prisma migrate dev` locally.
-#   The pod inherits the same IRSA + SecretProviderClass as the service pod,
-#   so it gets the correct DATABASE_URL automatically.
+#   The pod uses the same ServiceAccount (IRSA) as the service pods and reads
+#   its secrets from SSM/Secrets Manager directly.
 
 # ── Services that need migrations ────────────────────────────────────────────
 # notification-service has no prisma dir — excluded
-declare -A SERVICE_SECRET=(
-  ["user-service"]="user-service-secrets:user-db-url"
-  ["product-service"]="product-service-secrets:product-db-url"
-  ["cart-service"]="cart-service-secrets:cart-db-url"
-  ["order-service"]="order-service-secrets:order-db-url"
-  ["payment-service"]="payment-service-secrets:payment-db-url"
+# Each entry is the SSM parameter (under SECRETS_PREFIX) holding that service's DATABASE_URL.
+declare -A SERVICE_DB_PARAM=(
+  ["user-service"]="db/user-url"
+  ["product-service"]="db/product-url"
+  ["cart-service"]="db/cart-url"
+  ["order-service"]="db/order-url"
+  ["payment-service"]="db/payment-url"
 )
 
 MIGRATION_FAILED=()
 
 for SERVICE in user-service product-service cart-service order-service payment-service; do
-  IFS=':' read -r SPC SECRET_NAME <<< "${SERVICE_SECRET[$SERVICE]}"
   IMAGE="${ECR_REGISTRY}/${PROJECT}/${SERVICE}:latest"
   POD_NAME="migrate-${SERVICE}"
+  DB_PARAM="${SERVICE_DB_PARAM[$SERVICE]}"
 
   info "[$SERVICE] Launching migration pod..."
 
   # Delete any leftover pod from a previous run
   kubectl delete pod "$POD_NAME" -n ecommerce --ignore-not-found --wait=false 2>/dev/null || true
 
-  # Build the pod spec as a YAML and apply it
-  # - Uses the same ServiceAccount (IRSA) as the service deployment
-  # - Mounts the SecretProviderClass so DATABASE_URL is available as a K8s secret
-  # - Runs `prisma db push` to create all tables, then exits
+  # The pod loads DATABASE_URL from SSM itself (dist/secrets.js, built from src/secrets.ts),
+  # then runs `prisma db push`. Same IRSA service account as the service pod; no CSI mount needed.
   cat <<EOF | kubectl apply -f -
 apiVersion: v1
 kind: Pod
@@ -253,30 +441,21 @@ metadata:
 spec:
   restartPolicy: Never
   serviceAccountName: ecommerce-services-sa
-  volumes:
-  - name: aws-secrets
-    csi:
-      driver: secrets-store.csi.k8s.io
-      readOnly: true
-      volumeAttributes:
-        secretProviderClass: "${SPC}"
   containers:
   - name: migrate
     image: ${IMAGE}
     imagePullPolicy: Always
-    command: ["npx", "prisma", "db", "push", "--accept-data-loss"]
-    volumeMounts:
-    - name: aws-secrets
-      mountPath: /mnt/secrets
-      readOnly: true
+    command:
+    - node
+    - -e
+    - "require('./dist/secrets').loadSecrets({DATABASE_URL:'${DB_PARAM}'}).then(function(){require('child_process').execFileSync('npx',['prisma','db','push','--accept-data-loss'],{stdio:'inherit'})}).catch(function(e){console.error(e);process.exit(1)})"
     env:
     - name: NODE_ENV
       value: "production"
-    - name: DATABASE_URL
-      valueFrom:
-        secretKeyRef:
-          name: ${SECRET_NAME}
-          key: database_url
+    - name: AWS_REGION
+      value: "${REGION}"
+    - name: SECRETS_PREFIX
+      value: "/${PROJECT}/${ENV}"
     resources:
       requests:
         memory: "128Mi"
@@ -328,8 +507,8 @@ header "Step 4b: Seeding product catalog"
 
 # WHY: the storefront is empty without products. product-service ships a seed
 # script (npm run seed → tsx prisma/seed.ts). We run it as a one-off pod using
-# the product-service image, with the same IRSA + SecretProviderClass so it
-# gets product-db-url automatically. Idempotent seeds are safe to re-run;
+# the product-service image, with the same IRSA ServiceAccount. The pod loads
+# DATABASE_URL from SSM itself. Idempotent seeds are safe to re-run;
 # this replaces the manual `node -e "new PrismaClient()..."` step.
 SEED_POD="seed-product-service"
 SEED_IMAGE="${ECR_REGISTRY}/${PROJECT}/product-service:latest"
@@ -348,31 +527,19 @@ metadata:
 spec:
   restartPolicy: Never
   serviceAccountName: ecommerce-services-sa
-  volumes:
-  - name: aws-secrets
-    csi:
-      driver: secrets-store.csi.k8s.io
-      readOnly: true
-      volumeAttributes:
-        secretProviderClass: "product-service-secrets"
   containers:
   - name: seed
     image: ${SEED_IMAGE}
     imagePullPolicy: Always
-    # Try npm run seed; if the script isn't present in the image, don't hard-fail.
-    command: ["sh", "-c", "npm run seed || echo 'SEED_SKIPPED: no seed script in image'"]
-    volumeMounts:
-    - name: aws-secrets
-      mountPath: /mnt/secrets
-      readOnly: true
+    # Load DATABASE_URL from SSM, then run npm run seed. If the script isn't present in the image, don't hard-fail.
+    command: ["sh", "-c", "node -e \"require('./dist/secrets').loadSecrets({DATABASE_URL:'db/product-url'}).then(function(){require('child_process').execFileSync('npm',['run','seed'],{stdio:'inherit'})}).catch(function(e){console.error(e);process.exit(1)})\" || echo 'SEED_SKIPPED: seed failed or no seed script in image'"]
     env:
     - name: NODE_ENV
       value: "production"
-    - name: DATABASE_URL
-      valueFrom:
-        secretKeyRef:
-          name: product-db-url
-          key: database_url
+    - name: AWS_REGION
+      value: "${REGION}"
+    - name: SECRETS_PREFIX
+      value: "/${PROJECT}/${ENV}"
     resources:
       requests:
         memory: "128Mi"
@@ -507,5 +674,5 @@ kubectl delete pod db-verify -n ecommerce --ignore-not-found 2>/dev/null || true
 echo ""
 echo -e "${BOLD}${GREEN}Database setup complete!${NC}"
 echo ""
-echo -e "Next step: Run ${CYAN}./06-Scripts/02-deploy-app.sh $ENV $REGION${NC}"
+echo -e "Next step: Run ${CYAN}./06-Scripts/03-terraform.sh $ENV $REGION apply${NC}, then ${CYAN}./06-Scripts/04-deploy-app.sh $ENV $REGION${NC}"
 echo ""

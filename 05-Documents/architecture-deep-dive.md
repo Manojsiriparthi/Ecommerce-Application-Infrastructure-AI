@@ -5,43 +5,45 @@ what problem it solves, and how the pieces fit together. Written for interview
 prep and onboarding. Where something is a design (not yet built in this repo),
 it is labelled **[DESIGN]**.
 
-Account: `497149484677` · Primary: `us-east-1` · DR: `us-west-2` · Domain: `pip-ecommerce.com`
+Account: `497149484677` · Primary: `us-east-1` · DR: `us-west-2` · Entry point: ALB DNS hostnames (no custom domain yet)
 
-![alt text](<WhatsApp Image 2026-09-29 at 00.13.52-1.jpeg>)
+![Architecture diagram](diagrams/architecture-diagram.jpeg)
 ---
 
 ## 1. The big picture
 
-A multi-region e-commerce SaaS on AWS EKS, provisioned with Terraform, deployed
-with a GitOps flow (ArgoCD), fronted by a custom domain over HTTPS, with an
-Aurora Global Database for cross-region disaster recovery.
+A multi-region e-commerce platform on AWS EKS, provisioned with Terraform, deployed
+with a GitOps flow (ArgoCD), with three Application Load Balancers and an
+Aurora Global Database for cross-region disaster recovery. No custom domain is
+configured yet, so users reach the app through ALB DNS hostnames over HTTP.
 
 ```
                          Internet
                             │
-                   Route53 (pip-ecommerce.com)
-                   PRIMARY / SECONDARY failover
+              Public frontend ALB (ALB DNS hostname)
+              Gateway API: 03-Kubernetes/frontend/gateway.yaml
                             │
             ┌───────────────┴────────────────┐
        us-east-1 (PRIMARY)              us-west-2 (DR, warm standby)
             │                                  │
-          WAF                                WAF
-            │                                  │
-   External ALB (HTTPS/ACM)          External ALB (HTTP)
-            │                                  │
      Frontend pods (Next.js)          Frontend pods
             │                                  │
-   Internal ALB  ── /api/* ──►        Internal ALB
-   user / product / cart /            (same services)
+   Internal backend ALB  ── /api/* ──►  Internal backend ALB
+   (03-Kubernetes/services/             (same services)
+    gateway-internal.yaml)
+   user / product / cart /
    order / payment / notification
             │                                  │
    Aurora PostgreSQL (writer)  ──►  Aurora secondary (read-only)
-   ElastiCache Redis                 (Global DB replication, <1s)
+   ElastiCache Redis                 (Aurora Global Database replication)
+
+   Admin ALB (Cognito-protected, 03-Kubernetes/admin/)
+   → ArgoCD, Grafana, Prometheus, Kibana
 ```
 
-Request flow for a page: Internet → Route53 resolves the domain → WAF filters →
-external ALB → frontend (Next.js) pod → the frontend's middleware proxies
-`/api/*` → internal ALB → the matching backend service → Aurora / Redis.
+Request flow for a page: Internet → public frontend ALB → frontend (Next.js) pod →
+the frontend's server-side route (`app/api/region/route.ts`, `lib/api.ts`) calls
+the internal backend ALB → the matching backend service → Aurora / Redis.
 
 ---
 
@@ -64,8 +66,8 @@ They are not interchangeable.
   `JWT_SECRET` so verification works anywhere without calling back to
   user-service. (Seen in `user-service/src/index.ts`: `secret=process.env.JWT_SECRET`.)
 - **Why it must match across regions:** after a DR failover, tokens issued in
-  us-east-1 must still validate in us-west-2 — so the DR region is given the
-  **same** `JWT_SECRET` value (see `dr-app-secrets.tf`).
+  us-east-1 must still validate in us-west-2 — so the DR region must use the
+  **same** JWT value.
 
 ### 2.2 Internal service key — *proves one service is calling another*
 - **Problem it solves:** some endpoints are internal-only (e.g.
@@ -83,8 +85,9 @@ They are not interchangeable.
 - **Problem it solves:** ElastiCache Redis is a shared in-memory store. Without
   auth, anything that reaches it on the network can read/write sessions and carts.
 - **How:** Redis is configured with an AUTH token; services present it to connect.
-  Stored in Secrets Manager (`pip-project-ecommerce/prod/redis/auth-token`) and
-  mounted into cart/payment pods via the CSI driver.
+  The token is created by the `modules/elasticache` module and stored in Secrets
+  Manager. Cart and payment pods read it directly from AWS with their IRSA-bound
+  ServiceAccount (no Kubernetes Secret or CSI mount).
 - **Why Secrets Manager (not SSM) for this one:** it's a standalone raw secret
   value, and Secrets Manager supports rotation. The DB URLs and JWT secret are
   stored in **SSM SecureString** instead (see §6).
@@ -127,6 +130,11 @@ database subnets.
 
 ## 4. DNS: why CNAME vs A-record, and why an ALIAS A-record
 
+> **Status:** no domain is configured yet. The `route53-acm` module is gated by
+> `domain_name != ""`, so no hosted-zone records are created today. Users reach
+> the app through the ALB DNS hostnames. This section explains the design that
+> applies once a domain is added.
+
 ### The constraint
 - An **A record** maps a name → IP address(es).
 - A **CNAME** maps a name → another name.
@@ -137,11 +145,11 @@ database subnets.
 An ALB has **no fixed IP** — AWS changes its IPs freely. So you can't hardcode an
 A record with an IP, and you can't CNAME the apex to the ALB's DNS name.
 
-### The solution — Route53 **ALIAS A-record**
+### The solution (when a domain is added) — Route53 **ALIAS A-record**
 An alias A-record is an AWS-specific record that points at an AWS resource (the
 ALB) by name but **answers like an A record** (returns the ALB's current IPs,
-refreshed automatically). This is why the apex record in `route53-acm/main.tf`
-is an alias:
+refreshed automatically). Once `domain_name` is set, the apex record in
+`route53-acm/main.tf` would be an alias:
 ```hcl
 alias {
   name    = <alb_dns_name>
@@ -149,7 +157,7 @@ alias {
   evaluate_target_health = true
 }
 ```
-- **Apex (`pip-ecommerce.com`)** → alias A-record (CNAME not allowed here).
+- **Apex (`<domain>`)** → alias A-record (CNAME not allowed here).
 - **`www.`** → also an alias A-record here (could be a CNAME, kept as alias for
   consistency + health evaluation).
 - **Benefit:** when the ALB's IPs change (or the ALB is rebuilt), the alias
@@ -159,65 +167,61 @@ alias {
 
 ## 5. Why ACM certificate is required (and the regional catch)
 
+> **Status:** ACM certificates are gated by `domain_name` and are **not active**.
+> The public frontend Gateway (`03-Kubernetes/frontend/gateway.yaml`) currently
+> exposes only an HTTP:80 listener. The sections below describe what is needed
+> once a domain and certificate exist.
+
 - **Problem:** browsers require HTTPS; HTTPS needs a TLS certificate the browser
   trusts. A self-signed cert triggers warnings.
-- **ACM** issues a free, auto-renewing, publicly-trusted certificate for
-  `pip-ecommerce.com`. It's validated via DNS (a CNAME ACM asks you to add, which
-  Route53 does automatically in `route53-acm`).
-- **Attachment:** the cert is attached to the **ALB listener** (443) via the
-  ingress annotation `alb.ingress.kubernetes.io/certificate-arn`. The ALB
-  terminates TLS; traffic inside the VPC (ALB→pods) is plain HTTP, which is normal.
+- **ACM** issues a free, auto-renewing, publicly-trusted certificate for the
+  chosen domain. It's validated via DNS (a CNAME ACM asks you to add, which
+  Route53 would add automatically in `route53-acm`).
+- **Attachment (future):** the cert would be attached to an HTTPS listener on the
+  frontend Gateway (443). The ALB terminates TLS; traffic inside the VPC (ALB→pods)
+  is plain HTTP, which is normal.
 - **Regional catch:** ACM certs for ALBs are **regional**. A REGIONAL ALB in
   us-west-2 needs a cert issued **in us-west-2**. The us-east-1 cert cannot be
-  attached to the DR ALB. (This is why, during the DR demo, the DR ALB served
-  HTTP only — no us-west-2 cert yet. A full DR HTTPS setup needs a us-west-2 ACM
-  cert.)
+  attached to the DR ALB.
 - **CNAME/A vs cert:** the cert is tied to the **domain**, not the ALB. Changing
   the ALB does NOT require reissuing the cert — only re-pointing the Route53 alias.
 
 ---
 
-## 6. How a pod gets database credentials — IRSA + Secrets Store CSI (the key scenario)
+## 6. How a pod gets database credentials — IRSA + direct AWS reads (the key scenario)
 
 This is the most-asked "how does it actually work" question. **No secret is ever
-baked into an image or a plain env var in git.** Here is the full chain.
+baked into an image, a plain env var in git, or a Kubernetes Secret.** The
+platform has no Kubernetes Secrets and no Secrets Store CSI driver. Services read
+AWS directly. Here is the full chain.
 
 ### The actors
 - **IRSA** (IAM Roles for Service Accounts): maps a Kubernetes ServiceAccount to
   an AWS IAM role via the cluster's OIDC provider.
-- **Secrets Store CSI driver**: a Kubernetes add-on that mounts secrets from AWS
-  SSM / Secrets Manager into a pod as files (and optionally as K8s Secrets).
-- **SecretProviderClass**: declares WHICH AWS parameters/secrets to fetch and how
-  to expose them (`03-Kubernetes/secrets/secretproviderclass-db.yaml`).
+- **AWS SSM Parameter Store**: holds the `DATABASE_URL` SecureStrings at
+  `/${PROJECT}/${ENV}/db/${SVC}-url`, plus the JWT and internal service keys.
+- **AWS Secrets Manager**: holds the database master credentials
+  (`pip-project-ecommerce-db-credentials`) and the Redis AUTH token.
+- **`03-Kubernetes/platform/`**: the ServiceAccount manifests that carry the IRSA
+  annotation. These replace the former `secrets/` folder.
 
 ### Step-by-step: how `cart-service` gets its DB URL + Redis token
 1. The pod runs under ServiceAccount **`ecommerce-services-sa`**, which is
    annotated with an IAM role ARN (`...-services-role`, or `-dr-services-role` in
    the DR region).
 2. When the pod starts, EKS injects a short-lived **OIDC web-identity token**.
-3. The Secrets Store CSI driver, acting for the pod, calls
-   `sts:AssumeRoleWithWebIdentity` with that token → gets temporary AWS creds for
-   the services role. (If the role's trust policy doesn't trust this cluster's
-   OIDC provider, you get `AccessDenied` — exactly the cross-region bug we hit.)
-4. Using those creds, the driver fetches the objects named in the
-   `cart-service-secrets` SecretProviderClass:
-   - `/pip-project-ecommerce/prod/db/cart-url` (SSM SecureString) → alias
-     `database_url`
-   - `/pip-project-ecommerce/prod/app/jwt-secret` (SSM SecureString)
-   - `pip-project-ecommerce/prod/redis/auth-token` (Secrets Manager, JMESPath
-     `auth_token`)
+3. The service's AWS SDK exchanges that token with
+   `sts:AssumeRoleWithWebIdentity` → gets temporary AWS creds for the services
+   role. (If the role's trust policy doesn't trust this cluster's OIDC provider,
+   you get `AccessDenied` — exactly the cross-region bug we hit.)
+4. Using those creds, the service reads its own parameters at startup:
+   - `/${PROJECT}/${ENV}/db/cart-url` (SSM SecureString) → `DATABASE_URL`
+   - the JWT and internal service keys (SSM SecureStrings)
+   - the Redis AUTH token (Secrets Manager)
 5. The SecureString/secret values are **KMS-encrypted at rest**; the role also has
    `kms:Decrypt` (with a `kms:ViaService` condition for secretsmanager/ssm — and
-   `sns` for the login-publish path). The driver decrypts via KMS.
-6. The driver writes them into a Kubernetes Secret (e.g. `cart-db-url`,
-   `redis-secrets`) and mounts them. The container reads `DATABASE_URL` from that
-   secret as an env var:
-   ```yaml
-   env:
-   - name: DATABASE_URL
-     valueFrom: { secretKeyRef: { name: cart-db-url, key: database_url } }
-   ```
-7. Prisma connects to Aurora using `DATABASE_URL`.
+   `sns` for the login-publish path). KMS decrypts on read.
+6. Prisma connects to Aurora using the `DATABASE_URL` value read in step 4.
 
 ### Why this is secure
 - No secret in the image, git, or a plain ConfigMap.
@@ -244,8 +248,7 @@ writer endpoint works reliably, so `modules/aurora/proxy.tf` builds the URL from
     publishes `USER_LOGIN_SUCCESS` to a KMS-encrypted SNS topic — missing it =
     login 500.)
   - `lb-controller-role` — the AWS Load Balancer Controller (manages ALBs).
-  - `ebs-csi-role`, `cluster-autoscaler-role`, `secrets-store-csi-role` — each
-    scoped to its job.
+  - `ebs-csi-role`, `cluster-autoscaler-role` — each scoped to its job.
 - **DR note:** IRSA roles are **OIDC-bound per cluster**. Each EKS cluster has its
   own OIDC provider, so the DR cluster needs its own `-dr-services-role` whose
   trust policy trusts the us-west-2 OIDC issuer. Reusing the primary role in DR
@@ -254,9 +257,9 @@ writer endpoint works reliably, so `modules/aurora/proxy.tf` builds the URL from
 ### 7.2 Kubernetes RBAC (cluster-level identity)
 - **ServiceAccount** `ecommerce-services-sa` is the identity all backend pods run
   as; it carries the IRSA annotation that bridges K8s identity → AWS identity.
-- RBAC governs what that SA (and human users via the aws-auth/EKS access entries)
-  can do inside the cluster. The CSI driver runs under its own SA
-  (`secrets-store-csi-driver`) with its own IRSA role.
+- **RBAC governs what that SA (and human users via the aws-auth/EKS access entries)
+  can do inside the cluster.** Admin tooling is reached through the Cognito-protected
+  admin ALB, not public IPs.
 - **Separation:** pod → AWS access is granted ONLY through the SA's IRSA role, not
   node credentials — so a compromised pod can't use the node's broader permissions.
 
@@ -269,82 +272,104 @@ writer endpoint works reliably, so `modules/aurora/proxy.tf` builds the URL from
     wrong = pods "Can't reach database server" even though the DB is healthy —
     a bug we hit after rearranging SGs.)
   - Redis SG allows **6379 only from EKS nodes**.
-- **WAF** sits in front of the external ALB (OWASP top-10 rules) — filters
-  malicious requests before they reach the app.
-- **TLS** at the ALB (ACM); `sslmode=require` to Aurora.
+- **WAF:** the `modules/waf` web ACL provides managed rule groups and sends its
+  logs to Firehose/S3.
+- **TLS:** Aurora connections use `sslmode=require`. ALB HTTPS is not active yet
+  because the ACM certificate is gated on `domain_name` (see §5).
 - Different VPC CIDRs per region (10.1/16 primary, 10.2/16 DR) so they could peer
   without overlap.
 
 ---
 
-## 8. The ingress files — how traffic is designed
+## 8. The Gateway files — how traffic is designed
 
-Two ALBs, two ingress objects (`03-Kubernetes/`):
+Ingress has been replaced by the Gateway API (`Gateway`, `HTTPRoute`,
+`TargetGroupConfiguration`, `LoadBalancerConfiguration`). Each route references a
+Kubernetes Service by name, so per-service Service manifests are still required.
+There are three ALBs:
 
-### External ingress (`frontend/ingress.yaml`) — internet-facing
-- `scheme: internet-facing`, `target-type: ip` (routes straight to pod IPs).
-- `group.name: external-alb-group` — lets multiple ingresses share ONE ALB
-  (cost + simplicity).
-- Health check path `/`, success code 200.
-- Stickiness (lb_cookie, 24h) so a user keeps hitting the same pod (session
-  affinity).
-- `subnets:` annotation is **patched per-region** by `02-deploy-app.sh` from the
-  real public subnet IDs — this is why using the wrong region's subnets gives
-  `InvalidSubnetID.NotFound`. (The deploy script renders this to a temp file so
-  the source keeps its placeholder and each region gets its own subnets.)
-- HTTPS: add `certificate-arn` + `listen-ports [{HTTP:80},{HTTPS:443}]` +
-  `ssl-redirect: 443` once the ACM cert is wired.
-- Routes `/` → `frontend-service`.
+| ALB | Exposure | Defined in | Serves |
+|---|---|---|---|
+| Public frontend ALB | internet-facing | `03-Kubernetes/frontend/gateway.yaml` | frontend pods |
+| Admin ALB | Cognito-protected | Terraform (`modules/monitoring-access`), bound via `03-Kubernetes/admin/` | ArgoCD, Grafana, Prometheus, Kibana |
+| Internal backend ALB | internal | `03-Kubernetes/services/gateway-internal.yaml` | backend microservices |
 
-### Internal ingress (`services/ingress-internal.yaml`) — private
+### Public frontend Gateway (`frontend/gateway.yaml`) — internet-facing
+- `LoadBalancerConfiguration` sets `scheme: internet-facing` and the public subnets.
+  Subnet IDs are patched per region by `06-Scripts/04-deploy-app.sh` from the
+  public subnet tags, so using the wrong region's subnets gives
+  `InvalidSubnetID.NotFound`.
+- `TargetGroupConfiguration` sets `targetType: ip` (routes straight to pod IPs),
+  health check path `/`, and `lb_cookie` stickiness (24h) so a user keeps hitting
+  the same pod.
+- The `frontend-gateway` has an **HTTP:80** listener only. The `HTTPRoute`
+  `frontend-route` sends `/` → `frontend-service:80`.
+- Users reach it through the ALB DNS hostname (no custom domain yet).
+
+### Internal backend Gateway (`services/gateway-internal.yaml`) — private
 - `scheme: internal` — only reachable inside the VPC.
-- Path-based routing to each backend:
+- The `HTTPRoute` `services-internal-route` does path-based routing to each backend:
   `/api/users`→user-service:4001, `/api/products`→product-service:4002,
-  `/api/cart`→cart-service:4003, `/api/orders`→order-service:4004, etc.
-- The **frontend never calls backends directly.** Next.js middleware
-  (`frontend/middleware.ts`) proxies every `/api/*` request at runtime to
-  `INTERNAL_API_URL` (the internal ALB DNS, injected from the `ecommerce-config`
-  ConfigMap). This keeps backends private and avoids CORS.
+  `/api/cart`→cart-service:4003, `/api/orders`→order-service:4004, and so on.
+- Each backend has its own `TargetGroupConfiguration` (for example `/health` as
+  the health check path).
+- Browsers never call the internal ALB. The frontend's server-side code
+  (`lib/api.ts`, `app/api/region/route.ts`) calls it. This keeps backends private
+  and avoids CORS.
 
-### Why middleware proxy instead of Next.js rewrites
-Rewrites are baked at **build time**; `INTERNAL_API_URL` is only known at
-**runtime** (K8s ConfigMap). Build-time rewrites always saw `undefined` →
-`localhost` → connection refused. Middleware reads `process.env.INTERNAL_API_URL`
-on every request, so it always uses the live value. (One local exception:
-`/api/region` is served by the frontend itself for DR visibility, not proxied.)
+### Admin ALB (`admin/`) — team-only
+- Gateway API cannot attach Cognito, so Terraform creates the admin ALB and its
+  target groups (`modules/monitoring-access`). `admin/target-group-bindings.yaml`
+  uses `TargetGroupBinding` to register the ArgoCD, Grafana, Prometheus and Kibana
+  Service pods into those target groups.
+- Observability and admin tooling are reached through this Cognito-protected ALB,
+  not through public IPs.
+
+### Why the frontend has no Next.js middleware proxy
+The Next.js middleware was removed because it runs on the Edge runtime and cannot
+use the AWS SDK. Routing to the backends is handled server-side by the frontend
+code above, not by `middleware.ts`.
+
 
 ---
 
-## 9. Disaster recovery — what we built and demonstrated
+## 9. Disaster recovery — what we built and how it is exercised
 
 ### Design: warm standby, Aurora Global Database
 - **Primary** us-east-1 serves all traffic. **DR** us-west-2 runs the same EKS +
-  app, with Aurora as a **read-only secondary** replicating from primary (<1s lag).
-- **Route53 failover records:** PRIMARY (us-east-1 ALB) with a health check,
-  SECONDARY (us-west-2 ALB). If primary is unhealthy, Route53 serves SECONDARY.
+  app, with Aurora as a **read-only secondary** replicating from the primary.
+  Replication is handled by Aurora Global Database.
+- The DR frontend is reached through its ALB hostname. No domain is configured,
+  so there are **no Route 53 failover records or health checks**. Route 53 is
+  gated by `domain_name`, and   the DR cutover is not DNS-based today.
+### Operator switches (`06-Scripts/05-dr-failover.sh`)
+| Mode | Type | Use when |
+|---|---|---|
+| `status` | read-only | check the global DB writer, the DR cluster and the DR ALB |
+| `drill` | **planned** switchover to DR, no data loss | test the DR path while the primary is healthy |
+| `outage` | **unplanned** failover (`--allow-data-loss`) | the primary region is really down |
+| `failback` | **planned** switchover to PRIMARY | the primary is healthy again |
 
-### Two independent failover switches (important)
-1. **Traffic failover (automatic):** Route53 health check / ALB target health. If
-   the primary ALB has no healthy targets (or the health check fails), Route53
-   routes the domain to the DR ALB. This is automatic.
-2. **Database write failover (manual, deliberate):** `aws rds
-   failover-global-cluster` promotes the DR Aurora secondary to writer. This is
-   NOT automatic — auto-promoting a DB risks split-brain on a transient blip, so
-   it's a human decision.
+- The Aurora writer is moved by the script (no manual `failover-global-cluster`
+  needed for normal use). Promotion is always a deliberate operator action and is
+  never automatic, because auto-promoting a DB risks split-brain on a transient blip.
+- The script scales up the DR node group and deploys the app stack to DR, then prints
+  the DR frontend ALB hostname.
 
-### What we demonstrated
-- Scaled the primary frontend to 0 → external ALB lost all healthy targets →
-  with `evaluate_target_health = true` on the primary record, Route53 marked
-  primary unhealthy → `pip-ecommerce.com` resolved to the **us-west-2 DR ALB IPs**
-  → DR region served the app. Restored by scaling the frontend back to 1.
-- **Lesson learned (documented):** on the PRIMARY failover record, `evaluate_
-  target_health=true` is what makes "scale frontend to 0" trigger failover. If you
-  instead want the explicit Route53 health check to drive it, you'd set it false
-  and fail the health check (e.g. change its probe port). The two methods are
-  mutually exclusive — pick one.
-- **DR limitation (warm standby):** no DR ElastiCache and no us-west-2 ACM cert in
-  the demo, so DR served HTTP and Redis-backed features (cart/session) degrade
-  until a full DR build. Core browse + (after DB promotion) login work.
+### Recovery targets (validated only by running the drill)
+- **Planned switchover (`drill`/`failback`):** targets no data loss.
+- **Unplanned failover (`outage`):** RPO can be greater than zero, because the last
+  writes not yet replicated to us-west-2 may be lost.
+- **RTO and RPO figures are targets, not measured facts.** Record actual values
+  from a drill before quoting any number. Aurora replication lag is read from
+  AWS during `status`, not assumed.
+
+### DR limitations (warm standby)
+- The DR region is a warm standby. Redis-backed features (cart/session) depend on
+  the DR ElastiCache state and may degrade until the DR build is complete.
+- The DR ALB is reached by hostname, so clients must be pointed at it manually
+  until a domain and Route 53 cutover exist.
+
 
 ---
 
@@ -413,21 +438,26 @@ These are not yet wired but are the natural next step (would use Argo Rollouts):
   canary matter once you need zero-downtime + automated safety gates.
 
 **DR vs app-version rollback — the parallel the question draws:**
-- *DR failover* recovers from a **region/infra** outage (Route53 → DR region).
+- *DR failover* recovers from a **region/infra** outage (`05-dr-failover.sh`:
+  switch the Aurora writer and deploy the app to us-west-2).
 - *Rollback* recovers from a **bad app version** (`kubectl rollout undo` / git
   revert → previous image). Same philosophy (fast reversible recovery), different
-  layer. Both are rehearsed, both are reversible, neither destroys data.
+  layer. Planned DR switchovers are rehearsed with `drill`. An unplanned `outage`
+  failover can lose the last unreplicated writes, so it is not a free undo.
 
 ---
 
 ## 11. Idempotency & "one apply per region" (operational design)
 
-- **DR secrets** are created in us-west-2 by Terraform (`dr-app-secrets.tf`) so DR
-  pods never miss `jwt-secret`, `redis/auth-token`, etc. (regional services).
-- **ALB auto-discovery** (`alb-discovery.tf`) reads the live ALB hostname from the
-  ingress so Route53 never points at a stale/dead ALB after a rebuild.
-- **Pre-apply cleanup** (`00-pre-apply-cleanup.sh`) deletes survivors (CloudWatch
-  log groups, orphaned WAF buckets) so a fresh apply doesn't hit "already exists".
+- **DR secrets and parameters** are created in us-west-2 by Terraform so DR pods
+  find the SSM parameters and Secrets Manager secrets they read directly.
+- **ALB hostname discovery** (`alb-discovery.tf`) reads live ALB hostnames from the
+  clusters. It was built for the Route 53 records, so it matters again once a
+  domain is added.
+- **FRESH=1 cleanup** (`06-Scripts/03-terraform.sh <env> <region> apply`) deletes leftover
+  CloudWatch log groups, query definitions, and logs buckets from a previous destroy, so a
+  fresh apply doesn't fail on existing resources.
+
 - **AWS provider pinned** `~> 5.60` so a provider major bump can't force the WAF
   S3 bucket to replace (which caused `BucketAlreadyExists`).
 
@@ -442,13 +472,13 @@ These are not yet wired but are the natural next step (would use Argo Rollouts):
   cross-replica correctness possible (rate limits, idempotency).
 - **Why alias A-record, not CNAME?** CNAME is illegal at the apex; ALB has no fixed
   IP; alias A-record returns the ALB's current IPs and auto-follows changes.
-- **Why ACM?** Browser-trusted auto-renewing TLS; attached to the ALB; regional
-  (DR needs its own us-west-2 cert).
-- **How do pods get DB creds?** IRSA (SA→IAM via OIDC) + Secrets Store CSI driver
-  fetches KMS-encrypted SSM/Secrets-Manager values and mounts them; no secret in
-  the image.
+- **Why ACM?** Browser-trusted auto-renewing TLS, attached to the ALB once a domain
+  exists; regional (DR would need its own us-west-2 cert). Not active today.
+- **How do pods get DB creds?** IRSA (SA→IAM via OIDC). Services read the SSM
+  SecureStrings and Secrets Manager secrets directly with the AWS SDK. No Kubernetes
+  Secret and no CSI mount; no secret in the image.
 - **How to roll back fast?** `kubectl rollout undo` (seconds) or git-revert → ArgoCD
   re-syncs the previous version.
-- **How does failover work?** Route53 PRIMARY/SECONDARY records + health/target
-  checks route the domain to the DR ALB automatically; DB promotion is a separate
-  manual step.
+- **How does failover work?** `05-dr-failover.sh outage` promotes the us-west-2
+  Aurora secondary (`--allow-data-loss`), and the DR app is deployed to us-west-2.
+  Users reach the DR ALB by its hostname; no DNS failover is configured today.

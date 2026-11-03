@@ -59,9 +59,9 @@ Step 7: DOCUMENT  — Write a post-mortem within 24 hours.
 
 ```bash
 # Check if the website responds
-curl -I https://ecommerce-pip.com
+curl -I http://<frontend-alb-hostname>/
 
-# Expected: HTTP/2 200
+# Expected: HTTP 200
 # Problem: Connection refused / 502 / 503
 ```
 
@@ -70,6 +70,8 @@ curl -I https://ecommerce-pip.com
 ```bash
 # Get your AWS credentials set up
 aws eks update-kubeconfig --name pip-project-ecommerce-cluster --region us-east-1
+# Check the public frontend ALB hostname (there is no domain yet)
+kubectl get gateway -n ecommerce
 
 # Check pod status
 kubectl get pods -n ecommerce
@@ -106,7 +108,7 @@ Are pods running?
     Are pods passing health checks?
     │
     ├── NO → Check logs: kubectl logs <pod> -n ecommerce
-    │        Common: DB connection failed, secret not mounted
+    │        Common: DB connection failed, SSM/Secrets Manager read denied (check the pod's IRSA role)
     │
     └── YES
         │
@@ -232,7 +234,9 @@ aws eks update-nodegroup-config \
 
 ## Scenario 4: Failover to DR Region (P1 — Region Failure)
 
-**Symptoms:** us-east-1 is having issues. Route53 health check alarm fires.
+**Symptoms:** us-east-1 is unavailable. Users cannot reach the frontend ALB.
+
+There is no domain yet, so there is no Route 53 failover. DR is reached through the DR ALB hostname that the script prints. Use `06-Scripts/05-dr-failover.sh` for every step. Do not run the Aurora promotion by hand.
 
 ### Step 1 — Confirm regional failure (5 minutes)
 
@@ -242,54 +246,40 @@ Check: AWS Service Health Dashboard for us-east-1
 If confirmed regional issue → proceed to failover
 ```
 
-### Step 2 — Promote Aurora Global Database (2 minutes)
+### Step 2 — Check global database and DR status
 
 ```bash
-# Remove secondary cluster from global DB and promote it to standalone
-aws rds remove-from-global-cluster \
-  --global-cluster-identifier pip-project-ecommerce-global-db \
-  --db-cluster-identifier pip-project-ecommerce-cluster-dr \
-  --region us-west-2
-
-# Wait for promotion to complete
-aws rds wait db-cluster-available \
-  --db-cluster-identifier pip-project-ecommerce-cluster-dr \
-  --region us-west-2
-
-echo "Aurora DR cluster is now the writer"
+cd 06-Scripts
+./05-dr-failover.sh status
 ```
 
-### Step 3 — Update Route53 (automatic via health checks)
-
-```
-Route53 health check detects primary ALB unhealthy
-→ Automatically switches DNS to DR ALB
-→ DNS propagation: ~60 seconds (TTL is 60s)
-
-Verify:
-nslookup ecommerce-pip.com
-# Should return DR region ALB IP
-```
-
-### Step 4 — Spin up EKS in DR region (us-west-2)
+### Step 3 — Promote Aurora Global Database (unplanned, data loss possible)
 
 ```bash
-# Run infra pipeline for prod with DR region active
-# OR manually:
-cd 01-Infrastructure/environments/prod
-terraform apply -var-file=prod.tfvars \
-  -var "primary_region=us-west-2"
+# Promotes us-west-2 to writer. Uses --allow-data-loss, so RPO may be > 0.
+./05-dr-failover.sh outage
+```
+
+### Step 4 — Scale DR nodes, deploy the app, and get the DR ALB hostname
+
+```bash
+# outage does not deploy; run the DR deploy path:
+./04-deploy-app.sh prod us-west-2 latest apply
+kubectl get gateway -n ecommerce --context <dr-cluster-context>
 ```
 
 ### Step 5 — Verify DR is serving traffic
 
 ```bash
-curl -I https://ecommerce-pip.com
-# Should return 200
-
-curl https://ecommerce-pip.com/api/users/health
-# Should return {"status":"ok"}
+DR_HOST=<dr-frontend-alb-hostname>
+curl -I http://$DR_HOST/
+curl -s http://$DR_HOST/api/users/health
+# Expected: HTTP 200 and {"status":"ok"}
 ```
+
+### Failback
+
+After us-east-1 recovers, run `./05-dr-failover.sh failback`. It switches Aurora back to us-east-1 with a planned switchover and redeploys there.
 
 ---
 

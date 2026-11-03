@@ -25,7 +25,7 @@
 
 ---
 
-![alt text](<WhatsApp Image 2026-09-29 at 00.13.52.jpeg>)
+![Architecture diagram](diagrams/architecture-diagram.jpeg)
 
 ## 1. What We Are Building
 
@@ -61,14 +61,9 @@ Think of it like a simplified version of Amazon or Flipkart — but built on mod
 
 ```
 Internet
-    │
+    │  (users open the public ALB DNS hostname;
+    │   no custom domain is configured yet)
     ▼
-┌─────────────────────────────────────────────┐
-│  Route53 (DNS)                              │
-│  ecommerce-pip.com → ALB                   │
-└──────────────────┬──────────────────────────┘
-                   │
-                   ▼
 ┌─────────────────────────────────────────────┐
 │  AWS WAF                                    │
 │  Blocks: SQL injection, XSS, bad bots       │
@@ -78,7 +73,9 @@ Internet
                    ▼
 ┌─────────────────────────────────────────────┐
 │  External ALB (internet-facing)             │
-│  HTTPS on port 443, HTTP redirects to 443   │
+│  Frontend ingress via Gateway API           │
+│  HTTP on port 80 (no TLS until a domain     │
+│  and ACM certificate exist)                 │
 │  Public Subnets: 10.1.1.0/24 – 10.1.3.0/24 │
 └──────────────────┬──────────────────────────┘
                    │
@@ -92,6 +89,7 @@ Internet
                    ▼
 ┌─────────────────────────────────────────────┐
 │  Internal ALB (private, VPC-only)           │
+│  Backend ingress via Gateway API            │
 │  HTTP port 80, path-based routing           │
 └──┬──────┬──────┬──────┬──────┬─────────────┘
    │      │      │      │      │
@@ -118,6 +116,12 @@ Internet
 │  ElastiCache Redis                          │
 │  Sessions, cart cache, rate limits          │
 │  Private Subnets, TLS + AUTH enabled        │
+└─────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────┐
+│  Admin ALB (internet-facing, Cognito-gated) │
+│  ArgoCD, Grafana, Prometheus, Kibana        │
+│  Routes defined in 03-Kubernetes/admin/     │
 └─────────────────────────────────────────────┘
 ```
 
@@ -149,7 +153,7 @@ pip-project-ecommerce/
 │       ├── iam-irsa/           ← IRSA roles for pods (OIDC-based)
 │       ├── messaging/          ← SNS + SQS
 │       ├── compute/            ← Bastion + Jenkins EC2
-│       └── route53-acm/        ← DNS + SSL certificate
+│       └── route53-acm/        ← DNS + SSL certificate (created only when domain_name is set)
 │
 ├── 02-Application-Code/        ← Microservices source code
 │   ├── frontend/               ← Next.js (TypeScript)
@@ -162,20 +166,33 @@ pip-project-ecommerce/
 │       └── notification-service/ ← Port 4006 — SMS + email
 │
 ├── 03-Kubernetes/              ← K8s manifests
-│   ├── frontend/               ← Deployment, Service, Ingress, HPA
-│   ├── services/               ← Per-service Deployment + Service YAMLs
-│   ├── secrets/                ← SecretProviderClass, ServiceAccount, ConfigMap
+│   ├── admin/                  ← Admin ALB target group bindings (ArgoCD, Grafana, Prometheus, Kibana)
+│   ├── frontend/               ← Deployment, Service, Gateway, HPA
+│   ├── platform/               ← ServiceAccounts (IRSA-bound); replaces the old secrets/ folder
+│   ├── services/               ← Per-service Deployment + Service YAMLs, gateway-internal.yaml
 │   └── argocd/                 ← ArgoCD Application + AppProject
 │
 ├── 04-Jenkins/                 ← CI/CD pipelines
 │   ├── infra-pipeline/         ← Terraform plan/apply/destroy
 │   └── ci-pipeline/            ← Build, test, scan, push, deploy
 │
-└── 05-Documents/               ← This folder — all documentation
-    ├── architecture.md         ← This file
-    ├── slo-sla.md              ← Service level objectives
-    ├── cost-model.md           ← Monthly cost projections
-    └── runbooks/               ← Operational procedures
+├── 05-Documents/               ← This folder — all documentation
+│   ├── architecture.md         ← This file
+│   ├── slo-sla.md              ← Service level objectives
+│   ├── cost-model.md           ← Monthly cost projections
+│   └── runbooks/               ← Operational procedures
+│
+├── 06-Scripts/                 ← Operational scripts, run in order
+│   ├── 01-prerequisites.sh     ← Install tools
+│   ├── 02-setup-database.sh    ← [setup|global]
+│   ├── 03-terraform.sh         ← ENV REGION [apply|destroy] (FRESH=1, SNAPSHOT=1)
+│   ├── 04-deploy-app.sh        ← ENV REGION IMAGE_TAG [apply|destroy]
+│   └── 05-dr-failover.sh       ← [status|drill|outage|failback]
+│
+└── 07-Lambda/                  ← Operational Lambdas (deploy.sh ENV REGION [deploy|test|destroy] [name])
+    ├── secrets-rotation/       ← Monthly DB master password + JWT/internal key rotation
+    ├── ebs-snapshot-backup/    ← Daily EBS snapshots, 7-day retention
+    └── sns-to-slack/           ← SNS → Slack notifications
 ```
 
 ---
@@ -240,16 +257,19 @@ Each service is an independent Node.js + TypeScript application. They each have 
 
 ```
 User's Browser
-      │  HTTPS
+      │  HTTP (ALB DNS hostname)
       ▼
 External ALB  ──── WAF ────► blocks malicious requests
-      │  HTTP
+      │  HTTP (Gateway API, 03-Kubernetes/frontend/gateway.yaml)
       ▼
 frontend (Next.js)
-      │  /api/users/*   ──────────────► user-service
+      │  server-side route app/api/region/route.ts + lib/api.ts
+      ▼
+Internal ALB  (03-Kubernetes/services/gateway-internal.yaml)
+      │  /api/users/*    ──────────────► user-service
       │  /api/products/* ─────────────► product-service
-      │  /api/cart/*    ──────────────► cart-service
-      │  /api/orders/*  ──────────────► order-service
+      │  /api/cart/*     ──────────────► cart-service
+      │  /api/orders/*   ──────────────► order-service
       │  /api/payments/* ─────────────► payment-service
                                              │
                                     calls user-service
@@ -278,20 +298,20 @@ frontend (Next.js)
 This explains what happens when a user visits the website and buys a product:
 
 ```
-Step 1: User types ecommerce-pip.com in browser
-         └─► Route53 resolves domain to External ALB IP
+Step 1: User opens the public ALB DNS hostname in the browser
+         └─► No custom domain yet, so Route 53 is not involved
 
 Step 2: Request hits AWS WAF
          └─► WAF checks: SQL injection? XSS? Rate limit exceeded?
          └─► If malicious → BLOCK (403)
          └─► If clean → ALLOW → forward to ALB
 
-Step 3: ALB receives HTTPS request on port 443
-         └─► ACM certificate handles TLS decryption
-         └─► Forwards HTTP to frontend pod on port 3000
+Step 3: Public ALB receives the HTTP request on port 80
+         └─► Gateway API routes it to the frontend pods on port 3000
+         └─► (TLS is added when a domain and ACM certificate are configured)
 
 Step 4: Frontend (Next.js) renders the product page
-         └─► Calls internal ALB: GET /api/products
+         └─► Server-side route (app/api/region/route.ts, lib/api.ts) calls the internal ALB: GET /api/products
          └─► Internal ALB routes to product-service:4002
          └─► product-service queries Aurora PostgreSQL
          └─► Returns product list to frontend
@@ -370,7 +390,7 @@ Aurora max: ~300 conn       Aurora max: ~300 conn (but used efficiently)
 ```
 Layer 1: Network Edge
   AWS WAF → blocks OWASP Top 10, rate limits IPs
-  Route53 → DNS-level protection
+  Admin ALB → Cognito authentication in front of ArgoCD, Grafana, Prometheus, Kibana
 
 Layer 2: Network
   VPC → private network, isolated from internet
@@ -386,7 +406,7 @@ Layer 3: Compute
 Layer 4: Application
   JWT authentication on all /api/* endpoints
   Internal service key on /internal/* endpoints
-  HTTPS everywhere (ALB terminates TLS with ACM cert)
+  HTTP on the public ALB today; HTTPS (ALB + ACM certificate) once a domain is configured
 
 Layer 5: Data
   KMS encryption for all data at rest:
@@ -396,8 +416,8 @@ Layer 5: Data
     ├─ Secrets Manager secrets (KMS)
     └─ SSM SecureString parameters (KMS)
   RDS Proxy requires TLS for DB connections
-  Secrets Manager for DB passwords (auto-rotatable)
-  SSM SecureString for JWT secret + internal key
+  Secrets Manager holds DB master credentials (pip-project-ecommerce-db-credentials), rotated monthly
+  SSM SecureString holds DATABASE_URL per service and JWT + internal keys
 
 Layer 6: Detection
   GuardDuty → AI-based threat detection on EC2, EKS, S3
@@ -407,16 +427,16 @@ Layer 6: Detection
 
 ### Secrets Management
 
-| Secret | Where Stored | How Pods Access |
+| Secret / setting | Where Stored | How Services Access It |
 |---|---|---|
-| DB password | AWS Secrets Manager | Secrets Store CSI driver → file mount |
-| Redis auth token | AWS Secrets Manager | Secrets Store CSI driver → file mount |
-| JWT secret | SSM SecureString | Secrets Store CSI driver → K8s Secret |
-| Internal service key | SSM SecureString | Secrets Store CSI driver → K8s Secret |
-| Redis host (non-sensitive) | SSM String | ecommerce-config ConfigMap |
-| SNS ARN (non-sensitive) | SSM String | ecommerce-config ConfigMap |
+| DB master credentials | AWS Secrets Manager (`pip-project-ecommerce-db-credentials`) | Read directly from AWS by the service's IRSA-bound ServiceAccount |
+| DB connection URL per service | SSM SecureString (`/${PROJECT}/${ENV}/db/${SVC}-url`) | Read directly from AWS by the service's IRSA-bound ServiceAccount |
+| Redis auth token | AWS Secrets Manager | Read directly from AWS by the service's IRSA-bound ServiceAccount |
+| JWT secret | SSM SecureString | Read directly from AWS by the service's IRSA-bound ServiceAccount |
+| Internal service key | SSM SecureString | Read directly from AWS by the service's IRSA-bound ServiceAccount |
+| Redis host, SNS ARN, ALB values (non-sensitive) | SSM String | Moving from ConfigMaps to SSM Parameter Store |
 
-> **Key principle:** No secret ever lives in a YAML file, environment variable baked into a Docker image, or `.env` file committed to git.
+> **Key principle:** No secret ever lives in a YAML file, environment variable baked into a Docker image, or `.env` file committed to git. The cluster holds no Kubernetes Secret objects and no CSI SecretProviderClass; services fetch what they need from AWS at runtime.
 
 ---
 
@@ -434,7 +454,6 @@ Layer 6: Detection
 │  → bootstrap ArgoCD on EKS                          │
 │  → deploy K8s manifests                             │
 │  → EKS smoke tests (dev only)                       │
-│  → Route53 A-records                                │
 └─────────────────────────────────────────────────────┘
 
 ┌─────────────────────────────────────────────────────┐
@@ -473,36 +492,33 @@ ArgoCD watches the `main` branch of this repository. When a PR is merged, ArgoCD
 | Component | Primary | DR (Standby) |
 |---|---|---|
 | Region | us-east-1 (N. Virginia) | us-west-2 (Oregon) |
-| Aurora | Writer + 2 Readers | Global DB replica (read-only) |
-| EKS | Active cluster | Not running (save cost) |
-| Route53 | A-record → primary ALB | Health check failover → DR ALB |
+| Aurora | Writer + 2 Readers | Aurora Global Database secondary (read-only until promoted) |
+| EKS | Active cluster | DR cluster, scaled up during failover (`DR_NODEGROUP_SIZE`) |
+| Entry point | Public ALB DNS hostname | DR public ALB DNS hostname (printed by the DR script) |
+
+> No domain is configured yet, so there is no DNS-level failover. Users reach the DR site through its ALB hostname until Route 53 is enabled.
 
 ### Failover Process
 
 ```
 Normal operation:
-  User → Route53 → us-east-1 ALB → EKS pods → Aurora Writer
+  User → public ALB (us-east-1) → frontend → internal ALB → EKS pods → Aurora Writer
 
-Failure detected (health check fails):
-  Route53 detects primary ALB unhealthy (health check every 30s)
-      │
-      ▼
-  Route53 switches DNS to DR ALB (< 2 minutes TTL)
-      │
-      ▼
-  Ops team promotes Aurora Global DB secondary to writer
-  (RTO: < 1 minute for Aurora promotion)
-      │
-      ▼
-  EKS cluster in us-west-2 spun up with same ArgoCD config
-  (RPO: < 1 hour — last Aurora replication lag)
+Operator runs 06-Scripts/05-dr-failover.sh:
+  status    → shows the global DB writer, DR cluster, and DR ALB
+  drill     → PLANNED switchover to us-west-2 (no data loss); used to test the DR path
+  outage    → UNPLANNED failover (--allow-data-loss) when the primary region is really down
+  failback  → PLANNED switchover back to us-east-1 and redeploys the app there
 ```
 
-| Metric | Target | How Achieved |
+- **Planned switchover (drill, failback):** no data loss. Used to validate the runbook while the primary is healthy.
+- **Unplanned failover (outage):** the secondary is promoted with `--allow-data-loss`. Writes not yet replicated when the primary failed are lost, so RPO can be greater than zero.
+
+| Metric | Target | Status |
 |---|---|---|
-| RTO (Recovery Time Objective) | < 2 minutes | Route53 health check failover |
-| RPO (Recovery Point Objective) | < 1 hour | Aurora Global DB replication lag < 1s |
-| Availability | 99.95% | Multi-AZ + Multi-Region |
+| RTO (Recovery Time Objective) | Target only | Not a measured value; validated only by running the drill |
+| RPO (Recovery Point Objective) | Target only | Depends on Aurora Global DB replication lag at the time of failure; not a measured value |
+| Availability | 99.95% | Target; Multi-AZ + Multi-Region |
 
 ---
 
@@ -510,19 +526,20 @@ Failure detected (health check fails):
 
 | Category | Service | Purpose |
 |---|---|---|
-| DNS | Route53 | Domain routing + health check failover |
+| DNS | Route 53 | Gated: created only when a domain is configured (none yet) |
 | Security | WAF v2 | OWASP protection, rate limiting |
-| Security | ACM | Free SSL/TLS certificates |
+| Security | Cognito | Authentication in front of the admin ALB |
 | Security | GuardDuty | AI threat detection |
 | Security | KMS | Encryption key management |
-| Security | Secrets Manager | DB + Redis credentials |
-| Security | SSM Parameter Store | App config + app secrets |
+| Security | Secrets Manager | DB master credentials + Redis auth token |
+| Security | SSM Parameter Store | DATABASE_URL, JWT/internal keys, non-sensitive settings |
 | Networking | VPC | Private network |
-| Networking | ALB | Layer 7 load balancer |
+| Networking | ALB | Layer 7 load balancers: public frontend, internal backend, Cognito-protected admin |
 | Compute | EKS | Kubernetes cluster |
 | Compute | EC2 (Bastion) | Jump host (SSM only) |
 | Compute | EC2 (Jenkins) | CI/CD server |
-| Database | Aurora PostgreSQL | Relational database |
+| Compute | Lambda | Secrets rotation, EBS snapshot backup, SNS-to-Slack notifications |
+| Database | Aurora PostgreSQL | Relational database (Global Database for DR) |
 | Database | ElastiCache Redis | Cache + session store |
 | Storage | S3 | WAF logs, ALB logs, CI artifacts |
 | Messaging | SNS | Event notifications (email, SMS, SQS) |
@@ -548,14 +565,11 @@ This uses official AWS architecture icons.
     <!-- Internet -->
     <mxCell id="2" value="Internet" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.internet_gateway;labelBackgroundColor=#ffffff;" vertex="1" parent="1"><mxGeometry x="360" y="20" width="60" height="60" as="geometry"/></mxCell>
 
-    <!-- Route53 -->
-    <mxCell id="3" value="Route53&#xa;ecommerce-pip.com" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.route_53;labelBackgroundColor=#ffffff;" vertex="1" parent="1"><mxGeometry x="360" y="120" width="60" height="60" as="geometry"/></mxCell>
-
     <!-- WAF -->
     <mxCell id="4" value="AWS WAF&#xa;OWASP + Rate Limit" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.waf;labelBackgroundColor=#ffffff;" vertex="1" parent="1"><mxGeometry x="360" y="220" width="60" height="60" as="geometry"/></mxCell>
 
     <!-- External ALB -->
-    <mxCell id="5" value="External ALB&#xa;internet-facing&#xa;HTTPS 443" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.application_load_balancer;labelBackgroundColor=#ffffff;" vertex="1" parent="1"><mxGeometry x="360" y="320" width="60" height="60" as="geometry"/></mxCell>
+    <mxCell id="5" value="External ALB&#xa;internet-facing&#xa;HTTP 80" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.application_load_balancer;labelBackgroundColor=#ffffff;" vertex="1" parent="1"><mxGeometry x="360" y="320" width="60" height="60" as="geometry"/></mxCell>
 
     <!-- Public Subnet box -->
     <mxCell id="6" value="Public Subnets (3 AZs)" style="swimlane;startSize=20;fillColor=#dae8fc;strokeColor=#6c8ebf;" vertex="1" parent="1"><mxGeometry x="160" y="300" width="460" height="110" as="geometry"/></mxCell>
@@ -593,8 +607,7 @@ This uses official AWS architecture icons.
     <mxCell id="20" value="DR Region (us-west-2)&#xa;Aurora Global DB Replica" style="shape=mxgraph.aws4.resourceIcon;resIcon=mxgraph.aws4.aurora;labelBackgroundColor=#ffffff;fillColor=#f8cecc;" vertex="1" parent="1"><mxGeometry x="700" y="760" width="60" height="60" as="geometry"/></mxCell>
 
     <!-- Arrows -->
-    <mxCell id="21" edge="1" source="2" target="3" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
-    <mxCell id="22" edge="1" source="3" target="4" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
+    <mxCell id="21" edge="1" source="2" target="4" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
     <mxCell id="23" edge="1" source="4" target="5" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
     <mxCell id="24" edge="1" source="5" target="7" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>
     <mxCell id="25" edge="1" source="7" target="8" parent="1"><mxGeometry relative="1" as="geometry"/></mxCell>

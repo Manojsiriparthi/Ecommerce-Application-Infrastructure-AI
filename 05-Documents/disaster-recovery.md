@@ -3,8 +3,8 @@
 **Project:** pip-project-ecommerce  
 **Primary Region:** us-east-1 (N. Virginia)  
 **DR Region:** us-west-2 (Oregon)  
-**Target RTO:** < 2 minutes (traffic rerouted)  
-**Target RPO:** < 1 hour (data loss window)  
+**Target RTO:** ~2 minutes to bring the DR endpoint up (TARGET, the drill must confirm)  
+**Target RPO:** 0 for a planned switchover; an unplanned failover can lose recent writes (TARGET, the drill must confirm)  
 **Last Updated:** 2026
 
 ---
@@ -23,22 +23,23 @@ This document tells you exactly what to do, step by step, if the primary AWS reg
 
 **Tools you need on your laptop before starting:**
 - AWS CLI configured (`aws configure`)
-- kubectl installed
-- terraform installed
+- kubectl, terraform and the other CLI tools (`06-Scripts/01-prerequisites.sh` installs them)
 - git access to this repo
+
+Run every DR action with the scripts in `06-Scripts/`, from the repo root. The manual `aws` and `kubectl` commands in this document are for checking status.
 
 **Time estimate per phase:**
 ```
 Phase 1 — Confirm failure:     5 minutes
-Phase 2 — Reroute traffic:     2 minutes (mostly automatic)
-Phase 3 — Promote database:    3 minutes
-Phase 4 — Spin up DR cluster:  25-35 minutes
-Phase 5 — Deploy application:  10 minutes
-Phase 6 — Verify everything:   10 minutes
-Phase 7 — Notify stakeholders: 5 minutes
+Phase 2 — Find the DR endpoint:   2 minutes
+Phase 3 — Promote database:       3 minutes
+Phase 4 — Build DR stack (if needed): 25-35 minutes
+Phase 5 — Deploy application:     10 minutes
+Phase 6 — Verify everything:      10 minutes
+Phase 7 — Notify stakeholders:    5 minutes
 ─────────────────────────────────────────
-Total:                        ~60 minutes to full recovery
-Traffic rerouted at:          ~2 minutes (users back online fast)
+Total:                            ~60 minutes (estimate; the drill must confirm)
+DR endpoint available:            after Phase 5 (no automatic DNS reroute)
 ```
 
 ---
@@ -47,19 +48,18 @@ Traffic rerouted at:          ~2 minutes (users back online fast)
 
 ```
 User's Browser
-      │ HTTPS
-      ▼
-Route53 (DNS) → ecommerce-pip.com
-      │ resolves to ↓
+      │ HTTP(S) to the ALB DNS hostname (no custom domain yet)
       ▼
 AWS WAF  (blocks attacks)
       │
       ▼
-External ALB  [us-east-1, public subnets]
+Public frontend ALB  [us-east-1, Gateway API: 03-Kubernetes/frontend/gateway.yaml]
       │
       ▼
 EKS Pods  [us-east-1, private subnets]
   frontend + 6 backend services
+  (internal backend ALB: 03-Kubernetes/services/gateway-internal.yaml)
+  (admin ALB, Cognito-protected: ArgoCD, Grafana, Prometheus, Kibana)
       │
       ▼
 RDS Proxy → Aurora PostgreSQL  [us-east-1, database subnets]
@@ -71,10 +71,11 @@ Aurora Global DB  [us-west-2, STANDBY — read-only]
 ```
 
 **What is ready in us-west-2 RIGHT NOW:**
-- ✅ Aurora secondary cluster running (read-only replica, lag < 1 second)
-- ❌ EKS cluster — NOT running (to save cost, spun up only during DR)
-- ❌ WAF — NOT configured (configured during DR)
-- ✅ Route53 health check configured — will auto-detect failure
+- ✅ Aurora secondary cluster running (read-only replica; check the lag in Step 3.1)
+- ❓ EKS DR cluster and worker nodes — check with `05-dr-failover.sh status`. The DR scripts scale the node group up.
+- ✅ WAF for us-west-2 is built by the DR stack (module `waf_dr`)
+- ❌ No custom domain and no Route 53 failover. Users reach the app through ALB hostnames.
+- ❌ ECR images in us-west-2 — ECR is not replicated, so the DR deploy builds and pushes them
 
 ---
 
@@ -101,68 +102,49 @@ If neither shows an issue → **the problem may be in your application, not AWS*
 ### Step 1.2 — Try to reach your application yourself
 
 ```bash
+# Get the primary frontend ALB hostname from the Gateway status
+# (if the cluster is reachable), or from the EC2 Load Balancers console
+kubectl get gateway -n ecommerce
+
 # Try the website
-curl -I https://ecommerce-pip.com
+curl -I http://<PRIMARY_ALB_HOSTNAME>
 
-# Try the health endpoints directly (bypasses DNS caching)
-curl -I https://ecommerce-pip.com/api/users/health
+# Try the user health endpoint directly
+curl -I http://<PRIMARY_ALB_HOSTNAME>/api/users/health
 
-# Check what DNS is returning
-nslookup ecommerce-pip.com
+# Check what DNS is returning for the ALB hostname
+nslookup <PRIMARY_ALB_HOSTNAME>
 ```
 
 **If the website is unreachable AND AWS confirms us-east-1 is down → proceed to Phase 2.**
 
-### Step 1.3 — Check Route53 health check status
+### Step 1.3 — Check the DR status
 
 ```bash
-# List all health checks
-aws route53 list-health-checks \
-  --query 'HealthChecks[*].[Id,HealthCheckConfig.FullyQualifiedDomainName,HealthCheckConfig.Type]' \
-  --output table
-
-# Get the health check status
-aws route53 get-health-check-status \
-  --health-check-id <HEALTH_CHECK_ID>
+./06-Scripts/05-dr-failover.sh status
 ```
 
-If Route53 already shows the health check as UNHEALTHY → DNS failover may already be happening automatically. Check Step 2.1 before doing anything manually.
+This shows which region is the Aurora global writer, the DR cluster and node group state, and the DR ALB hostname if one exists. Nothing reroutes automatically: this platform has no Route 53 failover. Run `outage` (Phase 3) only after AWS confirms us-east-1 is down.
 
 ---
 
-## PHASE 2 — Reroute Traffic to DR (2 minutes, mostly automatic)
+## PHASE 2 — Find the DR Endpoint (no DNS reroute)
 
-### How automatic failover works
+### There is no automatic DNS failover
 
-We set up Route53 with a **failover routing policy**:
+The platform has no custom domain yet (`domain_name` is empty), so Route 53 and ACM are not created and nothing moves users automatically. Users reach the app through ALB DNS hostnames. The DR endpoint is the DR frontend ALB hostname that `05-dr-failover.sh` prints.
 
-```
-Route53 record for ecommerce-pip.com:
-  PRIMARY:  → us-east-1 ALB  (health check every 10 seconds)
-  SECONDARY: → us-west-2 ALB  (used when primary is unhealthy)
-```
-
-When the health check fails 3 consecutive times (30 seconds), Route53 automatically updates DNS to point to the DR ALB.
-
-### Step 2.1 — Check if automatic failover already happened
+### Step 2.1 — Get the DR endpoint
 
 ```bash
-# Check current DNS resolution
-nslookup ecommerce-pip.com
-
-# Compare with us-east-1 ALB hostname (from AWS console)
-# If DNS now returns a us-west-2 address → failover already happened
-# us-east-1 ALB IPs are different from us-west-2 ALB IPs
+./06-Scripts/05-dr-failover.sh status
 ```
 
-### Step 2.2 — If automatic failover has NOT happened yet
+If the output includes a DR frontend hostname, the DR app is up. If it does not, the DR app is not deployed yet: continue with Phases 3 to 5.
 
-The DR ALB in us-west-2 may not exist yet (we create it during DR). So we need to:
-1. Create the EKS cluster in us-west-2 first (Phase 4)
-2. Then the ALB will be provisioned
-3. Then manually update Route53 if the health check hasn't done it automatically
+### Step 2.2 — Tell users where to go
 
-**Note:** While you work through Phases 3 and 4, Route53 health check will likely trigger automatic failover. Traffic will go to us-west-2 the moment a healthy ALB exists there and DNS propagates (TTL: 60 seconds).
+Do not give users the DR hostname until Phase 6 passes. Phase 7 covers what to tell stakeholders.
 
 ---
 
@@ -172,15 +154,14 @@ The DR ALB in us-west-2 may not exist yet (we create it during DR). So we need t
 
 ### Why promotion is needed
 
-The Aurora DR cluster in us-west-2 is currently **read-only**. It receives every write from us-east-1 via replication. When we promote it, it becomes a standalone writer that accepts reads AND writes.
+The Aurora DR cluster in us-west-2 is a read-only secondary. It receives writes from the us-east-1 primary via replication. Promoting it makes it the writer, so it accepts reads and writes. The DR scripts handle this:
 
 ```
 Before promotion:
   us-east-1 Aurora Writer ──replicates──► us-west-2 Aurora (read-only)
 
-After promotion:
-  us-east-1 Aurora Writer ──DISCONNECTED
-  us-west-2 Aurora ──promoted to Writer─► accepts reads + writes
+After outage (unplanned) or drill (planned switchover):
+  us-west-2 Aurora ──is the global writer─► accepts reads + writes
 ```
 
 ### Step 3.1 — Check current replication lag
@@ -197,49 +178,31 @@ aws cloudwatch get-metric-statistics \
   --statistics Average \
   --region us-west-2
 
-# Result is in milliseconds
-# If < 1000ms (1 second) → safe to promote, minimal data loss
-# If > 60000ms (1 minute) → some data loss expected, document it
+# Result is in milliseconds. Use this value as an estimate of the RPO
+# for an unplanned failover. A planned switchover (drill) loses no data.
 ```
 
 Write down the replication lag here: **_______ ms** (this is your RPO for this incident)
 
-### Step 3.2 — Remove DR cluster from Global Database and promote
+### Step 3.2 — Run the outage action (unplanned failover)
+
+Use this only for a real us-east-1 outage. For a test, use `05-dr-failover.sh drill` instead (see the DR test schedule).
 
 ```bash
-# This single command breaks the replication link and promotes
-# the DR cluster to a standalone writer cluster
-aws rds remove-from-global-cluster \
-  --global-cluster-identifier pip-project-ecommerce-global-db \
-  --db-cluster-identifier pip-project-ecommerce-cluster-dr \
-  --region us-west-2
+./06-Scripts/05-dr-failover.sh outage
 ```
 
-Expected output:
-```json
-{
-    "GlobalCluster": {
-        "GlobalClusterIdentifier": "pip-project-ecommerce-global-db",
-        "Status": "available"
-    }
-}
-```
+The script asks you to type `outage` to confirm. It runs `failover-global-cluster --allow-data-loss` against the Aurora global cluster in us-west-2, so the DR cluster becomes the writer. Because this is unplanned, **data written in us-east-1 but not yet replicated may be lost.** Record the RPO you measure here: **_______**
 
-### Step 3.3 — Wait for promotion to complete
+The script then scales the DR node group and deploys the app to us-west-2 (see Phase 5 for what it does).
+
+### Step 3.3 — Check the promotion
 
 ```bash
-# Watch the cluster status change from "promoting" to "available"
-# Run this command every 10 seconds until you see "available"
-watch -n 10 "aws rds describe-db-clusters \
-  --db-cluster-identifier pip-project-ecommerce-cluster-dr \
-  --region us-west-2 \
-  --query 'DBClusters[0].Status' \
-  --output text"
-
-# Typical promotion time: 1-2 minutes
+./06-Scripts/05-dr-failover.sh status
 ```
 
-When you see `available` → the database is promoted and ready.
+Confirm that the Aurora global cluster writer is in us-west-2 before you continue.
 
 ### Step 3.4 — Get the new writer endpoint
 
@@ -254,46 +217,35 @@ aws rds describe-db-clusters \
 
 Write this down: **DB writer endpoint: _______________________________**
 
-You will need this in Phase 5 to update the database connection for the application.
+### Step 3.5 — Confirm the app's database settings
 
-### Step 3.5 — Update Secrets Manager with new DB endpoint
+The app does not use Kubernetes Secrets. Services read the database settings directly at runtime through IRSA:
 
-The pods read the DB host from Secrets Manager. Update it so new pods connect to the DR database:
+- **Secrets Manager:** `pip-project-ecommerce-db-credentials` (DB username and password)
+- **SSM Parameter Store:** `DATABASE_URL` SecureStrings at `/pip-project-ecommerce/${ENV}/db/<service>-url`
+
+Check that the `DATABASE_URL` parameters in us-west-2 point at the writer endpoint from Step 3.4. Do not edit the secret by hand. If they do not, fix them with the DR scripts and confirm before continuing.
 
 ```bash
-# Get the current secret value
-aws secretsmanager get-secret-value \
-  --secret-id pip-project-ecommerce-db-credentials \
+aws ssm get-parameter \
+  --name /pip-project-ecommerce/prod/db/user-service-url \
+  --with-decryption \
   --region us-west-2 \
-  --query SecretString \
+  --query Parameter.Value \
   --output text
-
-# Update the host to point to the promoted DR cluster endpoint
-DR_DB_HOST="<paste the endpoint from Step 3.4>"
-
-aws secretsmanager put-secret-value \
-  --secret-id pip-project-ecommerce-db-credentials \
-  --region us-west-2 \
-  --secret-string "{
-    \"username\": \"pipadmin\",
-    \"password\": \"<your_db_password>\",
-    \"engine\": \"postgres\",
-    \"port\": 5432,
-    \"host\": \"${DR_DB_HOST}\"
-  }"
-
-echo "✅ Secrets Manager updated with DR database endpoint"
 ```
 
 ---
 
 ## PHASE 4 — Provision EKS Cluster in DR Region (25-35 minutes)
 
-The EKS cluster in us-west-2 does not exist yet. We provision it now using Terraform.
+The EKS cluster in us-west-2 is built by the Terraform wrapper. For the drill and outage paths, `05-dr-failover.sh` scales the DR node group; the cluster itself must already exist, so build it here if `status` shows it is missing.
 
-> ☕ **This phase takes 25-35 minutes.** While Terraform runs, the database is already promoted and Route53 is rerouting traffic. Users may see errors until Phase 5 completes — that is expected.
+> ☕ **This phase takes 25-35 minutes.** Users may see errors until Phase 5 completes. That is expected.
 
 ### Step 4.1 — Set environment variables
+
+The wrapper stops if these are unset, so export them first. Take the values from your password manager, not from git:
 
 ```bash
 export AWS_DEFAULT_REGION=us-west-2
@@ -304,192 +256,64 @@ export TF_VAR_internal_service_key="<your internal service key>"
 export TF_VAR_redis_auth_token="<your Redis auth token>"
 ```
 
-> **Where to find these values:** They are stored in AWS Secrets Manager in us-east-1. If us-east-1 is completely unavailable, use the values you recorded when you first ran the infra pipeline. Keep these in a secure password manager — not in git.
-
-### Step 4.2 — Update prod.tfvars for DR region
+### Step 4.2 — Build the DR stack with the Terraform wrapper
 
 ```bash
-cd 01-Infrastructure/environments/prod
+./06-Scripts/03-terraform.sh prod us-west-2 apply
 ```
 
-Edit `prod.tfvars` — change the primary region to us-west-2:
-
-```hcl
-# Temporary DR configuration — revert after primary region recovers
-primary_region = "us-west-2"   # was us-east-1
-dr_region      = "us-east-1"   # swap the regions
-environment    = "prod"
-
-# us-west-2 availability zones
-azs = ["us-west-2a", "us-west-2b", "us-west-2c"]
-
-# us-west-2 specific values
-ami_id = "ami-0ecc74eca1d66d8a6"   # Amazon Linux 2023, us-west-2
-
-# Keep everything else the same
-```
-
-> **Do NOT commit this change to git yet.** Make the change locally, apply, then revert after recovery.
-
-### Step 4.3 — Run Terraform plan to confirm what will be created
+Use `FRESH=1` only if a previous destroy left CloudWatch log groups or logs buckets behind. It deletes them before apply:
 
 ```bash
-terraform init -reconfigure
-terraform plan \
-  -var-file=prod.tfvars \
-  -var "domain_name=ecommerce-pip.com" \
-  -out=dr-tfplan.binary
-
-# Review the plan — you should see VPC, EKS, ElastiCache being created
-# Aurora should NOT be created (it already exists as pip-project-ecommerce-cluster-dr)
-terraform show -no-color dr-tfplan.binary | head -50
+FRESH=1 ./06-Scripts/03-terraform.sh prod us-west-2 apply
 ```
 
-### Step 4.4 — Apply (this takes ~25-35 minutes)
+The wrapper applies in phases: the EKS cluster and networking first, then the EKS add-ons once Helm can connect. Expect the full apply to take about 25-35 minutes. Terraform creates the us-west-2 VPC, EKS cluster, ElastiCache, WAF (`waf_dr`) and the rest of the stack. It does not recreate the Aurora global cluster.
 
-```bash
-terraform apply dr-tfplan.binary
-```
-
-While this runs, you will see resources being created in order:
-```
-1. VPC + subnets + route tables + security groups   (~3 min)
-2. KMS keys + Secrets Manager + SSM params          (~1 min)
-3. IAM roles                                        (~1 min)
-4. EKS cluster (control plane)                      (~15 min)  ← longest step
-5. EKS node groups                                  (~5 min)
-6. Helm addons (LB controller, autoscaler, etc.)    (~5 min)
-7. ElastiCache Redis                                (~5 min)
-8. WAF + S3 logs bucket                             (~1 min)
-```
-
-### Step 4.5 — Update kubeconfig to point to DR cluster
+### Step 4.3 — Confirm the cluster
 
 ```bash
 aws eks update-kubeconfig \
   --name pip-project-ecommerce-cluster \
   --region us-west-2
 
-# Verify connection
 kubectl cluster-info
 kubectl get nodes
-
-# You should see 3 nodes in Ready state
 ```
+
+Nodes should be Ready. The scripts scale the node group to `DR_NODEGROUP_SIZE` (default 3) when you run `drill` or `outage`.
 
 ---
 
 ## PHASE 5 — Deploy Application to DR Cluster (10 minutes)
 
-The EKS cluster is running but empty. Deploy everything.
+The EKS cluster is running but empty. The deploy script builds and pushes images to the us-west-2 ECR (ECR is not replicated across regions), applies the manifests, and waits for the Gateways.
 
-### Step 5.1 — Apply K8s namespace and secrets first
+### Step 5.1 — Run the DR action (drill or outage)
 
-```bash
-cd <repo-root>
+For an outage, run `outage` (Phase 3). For a drill, run `drill`. Both call the same deploy step, which:
 
-# Create the namespace
-kubectl apply -f 03-Kubernetes/namespace.yaml
+1. Scales the `pip-project-ecommerce-workers` node group to `DR_NODEGROUP_SIZE`.
+2. Runs `./06-Scripts/04-deploy-app.sh prod us-west-2 latest apply`.
+3. Prints the DR frontend hostname as `http://<gateway-address>`.
 
-# Apply SecretProviderClass — tells CSI driver where to get secrets from Secrets Manager
-kubectl apply -f 03-Kubernetes/secrets/
-
-# Verify secrets are readable
-kubectl get secretproviderclass -n ecommerce
-```
-
-### Step 5.2 — Apply the shared ConfigMap
-
-The ConfigMap has the Redis host, SNS ARN, and other non-sensitive config. Update it first with the DR region values:
+If you need to redeploy the app by hand, run the deploy script directly:
 
 ```bash
-# Get Redis endpoint from the new ElastiCache cluster
-DR_REDIS_HOST=$(aws elasticache describe-replication-groups \
-  --replication-group-id pip-project-ecommerce-redis \
-  --region us-west-2 \
-  --query 'ReplicationGroups[0].NodeGroups[0].PrimaryEndpoint.Address' \
-  --output text)
-
-echo "Redis host: $DR_REDIS_HOST"
-
-# Update the ConfigMap with DR values
-kubectl create configmap ecommerce-config \
-  --namespace ecommerce \
-  --from-literal=aws_region=us-west-2 \
-  --from-literal=redis_host=$DR_REDIS_HOST \
-  --from-literal=redis_port=6379 \
-  --from-literal=sns_topic_arn=$(aws sns list-topics --region us-west-2 \
-    --query "Topics[?contains(TopicArn,'pip-project-ecommerce')].TopicArn" \
-    --output text) \
-  --from-literal=ses_from_email=noreply@ecommerce-pip.com \
-  --dry-run=client -o yaml | kubectl apply -f -
+./06-Scripts/04-deploy-app.sh prod us-west-2 latest apply
 ```
 
-### Step 5.3 — Deploy backend services
+### Step 5.2 — Get the DR ALB hostname
+
+The DR endpoint is the DR frontend ALB hostname. It is printed at the end of the drill and is also on the frontend Gateway:
 
 ```bash
-# Deploy all 6 backend services
-kubectl apply -f 03-Kubernetes/services/ --recursive
-
-# Watch pods come up
-kubectl get pods -n ecommerce -w
-
-# Wait until all pods show Running (1-2 minutes each)
-# Expected: 2 replicas per service = 12 backend pods
+kubectl get gateway -n ecommerce
 ```
 
-### Step 5.4 — Deploy frontend
+Write down the DR ALB hostname: **_________________________________**
 
-```bash
-kubectl apply -f 03-Kubernetes/frontend/
-
-# Wait for frontend pods
-kubectl rollout status deployment/frontend-deployment -n ecommerce --timeout=300s
-```
-
-### Step 5.5 — Wait for ALB to be provisioned
-
-The AWS Load Balancer Controller creates the ALB when the Ingress resource is applied. This takes 2-3 minutes.
-
-```bash
-# Watch for the ALB to get an address
-kubectl get ingress -n ecommerce -w
-
-# Wait until ADDRESS column shows a value like:
-# k8s-ecommerce-frontend-xxxx.us-west-2.elb.amazonaws.com
-```
-
-Write down the DR ALB DNS: **_________________________________**
-
-### Step 5.6 — Update Route53 to point to DR ALB
-
-```bash
-DR_ALB_DNS="<paste from Step 5.5>"
-HOSTED_ZONE_ID=$(aws route53 list-hosted-zones \
-  --query "HostedZones[?Name=='ecommerce-pip.com.'].Id" \
-  --output text | cut -d'/' -f3)
-
-# Update the A record to point directly to DR ALB
-aws route53 change-resource-record-sets \
-  --hosted-zone-id $HOSTED_ZONE_ID \
-  --change-batch "{
-    \"Changes\": [{
-      \"Action\": \"UPSERT\",
-      \"ResourceRecordSet\": {
-        \"Name\": \"ecommerce-pip.com\",
-        \"Type\": \"A\",
-        \"AliasTarget\": {
-          \"HostedZoneId\": \"Z1H1FL5HABSF5\",
-          \"DNSName\": \"${DR_ALB_DNS}\",
-          \"EvaluateTargetHealth\": true
-        }
-      }
-    }]
-  }"
-
-echo "✅ Route53 updated to DR ALB"
-echo "DNS will propagate in ~60 seconds (TTL is 60)"
-```
+There is no Route 53 record to update. Users reach the app through this hostname.
 
 ---
 
@@ -516,22 +340,21 @@ aws rds describe-db-clusters \
 # All nodes should be Ready
 kubectl get nodes
 
-# Expected output (3 nodes):
-# NAME                          STATUS   ROLES    AGE   VERSION
-# ip-10-x-x-x.us-west-2...     Ready    <none>   5m    v1.32.x
-# ip-10-x-x-x.us-west-2...     Ready    <none>   5m    v1.32.x
-# ip-10-x-x-x.us-west-2...     Ready    <none>   5m    v1.32.x
+# Expected: Ready nodes (the drill and outage actions scale the node group to DR_NODEGROUP_SIZE, default 3)
 ```
 
-### Step 6.3 — Pods check
+### Step 6.3 — Pods and Gateways check
 
 ```bash
 # All pods should be Running
 kubectl get pods -n ecommerce
 
+# Gateways should have an ADDRESS (the ALB hostname)
+kubectl get gateway -n ecommerce
+
 # If any pod is in Error or CrashLoopBackOff:
 kubectl logs <pod-name> -n ecommerce --tail=30
-# Most likely cause: wrong DB host or Redis host in secrets/configmap
+# Most likely cause: DATABASE_URL in SSM still points at the old writer, or a missing IRSA permission
 ```
 
 ### Step 6.4 — Health endpoint checks
@@ -549,19 +372,18 @@ done
 ### Step 6.5 — Full smoke test from outside
 
 ```bash
-# Wait 60 seconds for DNS to propagate first
-sleep 60
+DR_HOST="<DR ALB hostname from Step 5.2>"
 
 # Test the website responds
-curl -I https://ecommerce-pip.com
-# Expected: HTTP/2 200
+curl -I http://${DR_HOST}
+# Expected: HTTP/1.1 200 OK
 
 # Test the user health endpoint
-curl -s https://ecommerce-pip.com/api/users/health | python3 -m json.tool
+curl -s http://${DR_HOST}/api/users/health | python3 -m json.tool
 # Expected: {"service": "user-service", "status": "ok"}
 
 # Test product listing (read from DB)
-curl -s https://ecommerce-pip.com/api/products | python3 -m json.tool
+curl -s http://${DR_HOST}/api/products | python3 -m json.tool
 # Expected: {"products": [...]}
 ```
 
@@ -585,14 +407,14 @@ aws elbv2 describe-target-health \
 
 ```bash
 # 1. Register a test user
-curl -X POST https://ecommerce-pip.com/api/users/register \
+curl -X POST http://${DR_HOST}/api/users/register \
   -H "Content-Type: application/json" \
   -d '{"name":"DR Test","email":"drtest@test.com","phone":"9999999999","password":"DrTest123!"}'
 
 # Expected: {"user":{"id":"...","name":"DR Test",...}}
 
 # 2. Login
-curl -X POST https://ecommerce-pip.com/api/users/login \
+curl -X POST http://${DR_HOST}/api/users/login \
   -H "Content-Type: application/json" \
   -d '{"email":"drtest@test.com","phone":"9999999999","password":"DrTest123!"}'
 
@@ -600,7 +422,7 @@ curl -X POST https://ecommerce-pip.com/api/users/login \
 # Copy the token
 
 # 3. List products (confirms DB reads work)
-curl https://ecommerce-pip.com/api/products
+curl http://${DR_HOST}/api/products
 # Expected: {"products":[...]}
 ```
 
@@ -620,12 +442,14 @@ Status:     ✅ Service RESTORED
 Affected:   [describe what users saw, e.g. "Website unavailable for X minutes"]
 Root cause: us-east-1 regional issue — [brief description]
 Resolution: Failed over to us-west-2 DR region
-Data loss:  [X ms replication lag at time of failover]
+Data loss:  [measured RPO from Step 3.2, or "none" for a planned switchover]
 
-Users can now access https://ecommerce-pip.com normally.
+Users can now access the app at [DR ALB hostname].
 We are monitoring the DR environment closely.
 Post-mortem will be published within 24 hours.
 ```
+
+The sns-to-slack Lambda can post alerts to Slack once its webhook is set after deploy (see `07-Lambda/deploy.sh`).
 
 ### Step 7.2 — Create incident ticket
 
@@ -644,43 +468,33 @@ Once us-east-1 is healthy again, you can fail back.
 
 > **Do not rush this.** The DR environment in us-west-2 is fully functional. Run it for at least 24 hours after primary recovery before failing back.
 
-### Step 8.1 — Rebuild Aurora Global Database
+### Step 8.1 — Fail back to us-east-1
 
 ```bash
-# Create a new global cluster with us-east-1 as primary again
-# The old us-east-1 cluster is destroyed — create a fresh one via Terraform
-# OR add the us-west-2 cluster as new primary and us-east-1 as new DR
-
-# Option: Use Terraform to rebuild primary region
-cd 01-Infrastructure/environments/prod
-
-# Revert prod.tfvars to original values:
-# primary_region = "us-east-1"
-# dr_region      = "us-west-2"
-
-terraform apply -var-file=prod.tfvars [all TF_VAR values]
+./06-Scripts/05-dr-failover.sh failback
 ```
 
-### Step 8.2 — Failback traffic to us-east-1
-
-Once us-east-1 EKS + Aurora are running and healthy:
+The script asks you to type `failback` to confirm. It runs a planned switchover of the Aurora global cluster back to us-east-1 (no data loss) and redeploys the app there. Check the result:
 
 ```bash
-# Update Route53 to point back to us-east-1 ALB
-# (same command as Step 5.6 but with us-east-1 ALB DNS and zone ID Z35SXDOTRQ7X7K)
+./06-Scripts/05-dr-failover.sh status
 ```
 
-### Step 8.3 — Destroy DR environment (cost saving)
+Rebuild the us-east-1 stack first with `./06-Scripts/03-terraform.sh prod us-east-1 apply` if its EKS cluster is missing.
+
+### Step 8.2 — Destroy DR environment (cost saving)
+
+Only do this after failback is confirmed.
 
 ```bash
-cd 01-Infrastructure/environments/prod
-# Set primary_region back to us-east-1 in prod.tfvars
-# Then destroy the us-west-2 resources
-terraform destroy -var-file=prod.tfvars \
-  -target=module.eks \
-  -target=module.eks_addons \
-  -target=module.elasticache
+# 1. Remove the app from the DR cluster (deletes pods and Gateways first)
+./06-Scripts/04-deploy-app.sh prod us-west-2 latest destroy
+
+# 2. Destroy the us-west-2 infrastructure (optional: SNAPSHOT=1 takes EBS snapshots first)
+SNAPSHOT=1 ./06-Scripts/03-terraform.sh prod us-west-2 destroy
 ```
+
+The app must be destroyed before Terraform. Otherwise the Gateway load balancers leave ENIs behind and the VPC teardown hangs.
 
 ---
 
@@ -698,32 +512,25 @@ Print this and keep it at your desk.
 │ Aurora DR:       pip-project-ecommerce-cluster-dr (us-west-2)│
 │ Global DB:       pip-project-ecommerce-global-db             │
 │ EKS cluster:     pip-project-ecommerce-cluster               │
-│ RDS Proxy:       pip-project-ecommerce-proxy                 │
 ├─────────────────────────────────────────────────────────────┤
-│ PHASE 1: Confirm failure (5 min)                             │
-│   health.aws.amazon.com → check us-east-1                   │
+│ STATUS:    ./06-Scripts/05-dr-failover.sh status            │
 │                                                             │
-│ PHASE 2: Traffic reroute (2 min, automatic via Route53)      │
-│   Check: nslookup ecommerce-pip.com                         │
+│ TEST:      ./06-Scripts/05-dr-failover.sh drill             │
+│   Planned switchover to us-west-2, no outage, no data loss  │
 │                                                             │
-│ PHASE 3: Promote Aurora (3 min)                              │
-│   aws rds remove-from-global-cluster \                      │
-│     --global-cluster-identifier pip-project-ecommerce-global-db \│
-│     --db-cluster-identifier pip-project-ecommerce-cluster-dr \│
-│     --region us-west-2                                       │
+│ OUTAGE:    ./06-Scripts/05-dr-failover.sh outage            │
+│   Unplanned failover (real us-east-1 outage only)           │
+│   Can lose data; RPO may be > 0                             │
 │                                                             │
-│ PHASE 4: Terraform EKS in us-west-2 (30 min)                 │
-│   Edit prod.tfvars: primary_region = "us-west-2"            │
-│   terraform apply dr-tfplan.binary                          │
+│ FAILBACK:  ./06-Scripts/05-dr-failover.sh failback          │
+│   Planned switchover back to us-east-1                      │
 │                                                             │
-│ PHASE 5: Deploy K8s app (10 min)                             │
-│   kubectl apply -f 03-Kubernetes/  --recursive              │
-│   Update Route53 to DR ALB                                  │
-│                                                             │
-│ PHASE 6: Verify (10 min)                                     │
-│   curl -I https://ecommerce-pip.com → 200 OK               │
-│   curl .../api/users/health → {"status":"ok"}              │
-│   Register + login test user                                │
+│ BUILD DR:  ./06-Scripts/03-terraform.sh prod us-west-2 apply│
+│ DEPLOY:    ./06-Scripts/04-deploy-app.sh prod us-west-2 latest apply │
+├─────────────────────────────────────────────────────────────┤
+│ VERIFY:    curl -I http://<DR_ALB_HOSTNAME> → 200 OK        │
+│            curl .../api/users/health → {"status":"ok"}      │
+│            Register + login test user                       │
 ├─────────────────────────────────────────────────────────────┤
 │ CONTACTS                                                     │
 │   On-call lead:  ___________________________                 │
@@ -739,13 +546,15 @@ Print this and keep it at your desk.
 | Problem | Symptom | Fix |
 |---------|---------|-----|
 | Pods stuck in Pending | `kubectl get pods` shows Pending | Nodes not ready yet — wait 5 more minutes for EKS node group |
-| Pods in CrashLoopBackOff | `kubectl logs <pod>` shows DB connection error | Secrets Manager not updated with new DB host — redo Step 3.5 |
+| Pods in CrashLoopBackOff | `kubectl logs <pod>` shows DB connection error | `DATABASE_URL` in SSM does not point at the DR writer — check Step 3.5 and fix the parameter |
 | ALB health check failing | `aws elbv2 describe-target-health` shows unhealthy | Pods not ready — check pod status with `kubectl get pods -n ecommerce` |
-| DNS still pointing to us-east-1 | `nslookup ecommerce-pip.com` returns old IP | Wait 60 seconds (TTL) OR manually force-update Route53 record |
+| Gateway has no ADDRESS | `kubectl get gateway -n ecommerce` shows no hostname | The AWS Load Balancer Controller may still be provisioning the ALB — wait a few minutes, then check controller logs |
 | Redis connection refused | Cart/payment pods crashing | ElastiCache not ready yet — wait 5 minutes then restart pods |
-| Terraform apply fails | Provider error or region mismatch | Make sure `primary_region = "us-west-2"` in prod.tfvars and run `terraform init -reconfigure` |
+| Terraform apply fails | Provider error or region mismatch | Check the `03-terraform.sh` arguments (`prod us-west-2 apply`), then run `terraform init -reconfigure` if needed |
+| Destroy hangs on VPC/ENIs | `03-terraform.sh destroy` stalls on subnets or security groups | Run `04-deploy-app.sh ... destroy` first so the ALB Gateways are removed, then retry |
+| Old CloudWatch log groups block apply | Apply fails with "already exists" on log groups | Re-run with `FRESH=1` (Terraform destroy does not delete log groups) |
 | Aurora promotion stuck | Status stays "promoting" for > 5 minutes | Check AWS RDS console in us-west-2 for error events |
-| No DB password available | TF_VAR not set | Check AWS Secrets Manager in us-east-1 (if accessible) or use your secure notes |
+| No DB password available | Secrets Manager not reachable | Check AWS Secrets Manager in us-east-1 (if accessible) or use your secure notes |
 
 ---
 
@@ -755,10 +564,11 @@ Run a DR test every 6 months to make sure this runbook still works.
 
 | Test | Frequency | What to test |
 |------|-----------|-------------|
-| DNS failover simulation | Every 6 months | Manually trigger Route53 health check failure |
-| Aurora promotion test | Every 6 months | Promote DR cluster to writer, then revert |
+| Drill (planned switchover) | Every 6 months | Run `05-dr-failover.sh drill`, then `failback` |
+| Aurora promotion test | Every 6 months | Included in the drill: confirm the writer moved with `status` |
 | Full DR drill | Annually | Follow all phases in a separate test environment |
 | Backup restore test | Quarterly | Restore Aurora snapshot to verify backup integrity |
+
 
 ---
 

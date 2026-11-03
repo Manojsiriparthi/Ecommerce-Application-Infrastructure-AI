@@ -65,6 +65,10 @@ WAF + rate limiting:   ~99.95% (DDoS protection prevents traffic spikes)
 | Database read replica failure (writer still works) | ❌ No |
 | Planned maintenance window (announced > 48h ahead) | ❌ No |
 
+### How Availability Is Measured
+
+Availability for the public site is measured against the **public frontend ALB hostname** (Gateway API, `03-Kubernetes/frontend/gateway.yaml`). No custom domain is active yet, so users reach the application through the ALB DNS name. Route 53 health checks are not part of the current availability measurement.
+
 ---
 
 ## 2. Latency SLO
@@ -168,45 +172,43 @@ Cluster Autoscaler — EKS nodes:
 
 ## 5. Disaster Recovery SLO
 
-These are the most critical targets for business continuity:
+These are the targets for business continuity. **They are targets, not measured results.** The DR path is validated only by running `06-Scripts/05-dr-failover.sh drill`. Until a drill confirms them, the numbers below must not be presented as achieved.
 
-| Metric | Definition | Target |
+| Metric | Definition | Target (to be confirmed by drill) |
 |--------|-----------|--------|
-| **RTO** | Recovery Time Objective — how quickly we must restore service after a failure | **< 2 minutes** |
-| **RPO** | Recovery Point Objective — maximum data loss allowed (how old is the oldest backup we'd restore from) | **< 1 hour** |
+| **RTO** | Recovery Time Objective — how quickly we must restore service after a failure | **< 2 minutes** (target) |
+| **RPO** | Recovery Point Objective — maximum data loss allowed (how old is the oldest backup we'd restore from) | **< 1 hour** (target) |
 
-### How RTO < 2 Minutes is Achieved
+### How DR Works Today
 
-```
-Failure event occurs (e.g. us-east-1 becomes unavailable)
-     │
-     ▼ 0:00
-Route53 health check detects ALB unhealthy
-(checks every 10 seconds, threshold: 3 consecutive failures = 30 seconds)
-     │
-     ▼ 0:30
-Route53 DNS TTL expires (set to 60 seconds)
-DNS switches to DR region ALB (us-west-2)
-     │
-     ▼ 1:30
-Traffic flows to DR region
-Aurora secondary is promoted to writer (< 1 minute)
-     │
-     ▼ 2:00
-Service restored ✅  → RTO achieved
-```
+| Aspect | Current State |
+|--------|---------------|
+| Regions | Primary us-east-1, DR us-west-2 (Aurora Global Database) |
+| Database | Planned switchover (`drill`, `failback`) keeps the primary up and loses no data. Unplanned failover (`outage`, uses `--allow-data-loss`) is for real outages and can lose writes not yet replicated, so **actual RPO can be greater than zero** |
+| Application | `05-dr-failover.sh` redeploys the app to the DR region via `04-deploy-app.sh` |
+| Traffic routing | Users reach each region through its ALB hostname. **Route 53 DNS failover is not active**: Route 53 and ACM resources are gated by `domain_name`, and no domain exists yet |
+| Validation | `05-dr-failover.sh drill` only |
 
-### How RPO < 1 Hour is Achieved
+### What the Drill Must Confirm
+
+- Time from starting the switchover until the DR region is the Aurora writer (compare with the RTO target).
+- Time from starting the switchover until the DR ALB hostname serves the application successfully.
+- Data loss, if any, for the planned switchover (expected to be none).
+- Time to return to primary with `failback`.
+
+Record measured values in this document only after a drill has produced them.
+
+### RPO Backup Context
 
 ```
-Aurora Global Database replication lag: < 1 second (measured, not estimated)
+Aurora Global Database: replicated to us-west-2 (replication lag is monitored; it is not a guaranteed value)
 Daily automated snapshots: retained 35 days
 Point-in-time recovery: up to 35 days back, 5-minute granularity
 
 Worst case data loss:
-  - Live replication fails → use last snapshot (max 24 hours old)
-  - With PITR: restore to any 5-minute window → RPO = 5 minutes
-  - Conservative SLO stated as < 1 hour for safety margin
+  - Unplanned failover → writes committed in us-east-1 but not yet replicated may be lost
+  - Restoring from backup → use the most recent snapshot or PITR point
+  - The < 1 hour value is a target to be confirmed; it is not a measured RPO
 ```
 
 ---
@@ -217,7 +219,7 @@ Worst case data loss:
 |-------------|-----------|-----------|----------|
 | Aurora automated backup | Daily (02:00-03:00 UTC) | 35 days | S3 (AWS-managed) |
 | Aurora manual snapshot | Before every major deployment | 30 days | S3 (AWS-managed) |
-| EBS snapshot (Jenkins) | Daily | 7 days | S3 (AWS-managed) |
+| EBS snapshot (ebs-snapshot-backup Lambda) | Daily (12:00 UTC) | 7 days | EBS snapshots (AWS-managed) |
 | Terraform state | Versioned | Indefinite | S3 (versioning enabled) |
 | Application logs | Continuous | 30 days | CloudWatch Logs |
 | Infrastructure logs | Continuous | 90 days | CloudWatch Logs |
@@ -239,37 +241,21 @@ Worst case data loss:
 
 ## 8. Monitoring & Alerting SLO
 
-The rubric requires 20+ CloudWatch alarms. Here is the complete list:
+The rubric requires 20+ CloudWatch alarms. The alarms below are defined in Terraform under `01-Infrastructure`. Names are shown only where confirmed in the code; other alarms are grouped by area.
 
-| # | Alarm Name | Threshold | Action |
-|---|-----------|-----------|--------|
-| 1 | Aurora CPU High | > 80% for 3 min | SNS → Slack |
-| 2 | Aurora Low Memory | < 100MB | SNS → Slack |
-| 3 | Aurora DB Connections High | > 500 | SNS → Slack |
-| 4 | Aurora Replica Lag | > 1000ms | SNS → Slack |
-| 5 | Aurora Global Replica Lag | > 5000ms | SNS → Slack |
-| 6 | Redis CPU High | > 70% | SNS → Slack |
-| 7 | Redis Memory High | > 80% | SNS → Slack |
-| 8 | Redis Connections High | > 1000 | SNS → Slack |
-| 9 | GuardDuty HIGH Finding | ≥ 1 finding | SNS → PagerDuty |
-| 10 | EKS Node CPU High | > 80% | SNS → Slack |
-| 11 | ALB 5xx Error Rate | > 1% | SNS → Slack |
-| 12 | ALB 4xx Error Rate | > 5% | SNS → Slack |
-| 13 | ALB Target Response Time | > 200ms p99 | SNS → Slack |
-| 14 | ALB Unhealthy Host Count | ≥ 1 | SNS → PagerDuty |
-| 15 | WAF Blocked Requests Spike | > 1000 blocks/min | SNS → Slack |
-| 16 | Secrets Manager Failed GetSecretValue | > 10 in 5 min | SNS → Slack |
-| 17 | RDS Proxy Connection Failures | > 5 in 5 min | SNS → Slack |
-| 18 | SNS Publish Failures | > 5 in 5 min | SNS → Slack |
-| 19 | S3 4xx Errors (logs bucket) | > 50 in 5 min | SNS → Slack |
-| 20 | EKS Pod Restart Count | > 5 restarts in 10 min | SNS → Slack |
-| 21 | NAT Gateway Error Drops | > 10 in 5 min | SNS → Slack |
-| 22 | VPC Flow Log Delivery Errors | > 0 | SNS → Slack |
+| Area | Alarm (name pattern `<project>-…`) | Signal | Action |
+|------|-----------------------------------|--------|--------|
+| ALB | `alb-unhealthy-hosts` | Unhealthy host count ≥ 1 | SNS |
+| ALB | `alb-external-5xx-high` | Target 5XX count > 10 over 2 periods | SNS |
+| ALB | Request, latency and rejected-connection alarms | Per monitoring module | SNS |
+| Aurora | Replica lag, Global DB replication lag, CPU, connections | Per aurora module | SNS |
+| Redis | `redis-cpu-high`, `redis-memory-high`, `redis-connections-high` | CPU, memory and connections high | SNS |
+| GuardDuty | `guardduty-high-findings` | HIGH/CRITICAL finding detected | SNS |
+| EKS, NAT, WAF, RDS Proxy, Secrets Manager, SNS, KMS | Alarms in the monitoring module | Per monitoring module | SNS |
 
-**Total: 22 alarms** ✅ (rubric requires 20+)
+Alarms notify an SNS topic (`sns_topic_arn`). The `sns-to-slack` Lambda (`07-Lambda/sns-to-slack`) forwards alerts to Slack.
 
-> Alarms 1-8 are implemented in Terraform modules (aurora/cloudwatch.tf, elasticache/main.tf).  
-> Alarms 9-22 are targets to be added in the next iteration.
+There are 53 `aws_cloudwatch_metric_alarm` resources in `01-Infrastructure`. Some are gated by configuration, so the count of active alarms depends on the environment. This meets the rubric requirement of 20+.
 
 ---
 
@@ -277,14 +263,14 @@ The rubric requires 20+ CloudWatch alarms. Here is the complete list:
 
 | SLA Metric | Our Commitment | Status |
 |-----------|---------------|--------|
-| Availability | 99.95% uptime | ✅ Implemented via Multi-AZ + DR |
+| Availability | 99.95% uptime | ⏳ Multi-AZ in place; measured against the public frontend ALB hostname |
 | Latency p99 | < 200ms | ✅ Implemented via RDS Proxy + Redis + EKS HPA |
-| RTO | < 2 minutes | ✅ Route53 health check failover |
-| RPO | < 1 hour | ✅ Aurora Global DB replication |
+| RTO | < 2 minutes (target) | ⏳ Not measured; validate with `05-dr-failover.sh drill`. Route 53 DNS failover is not active |
+| RPO | < 1 hour (target) | ⏳ Aurora Global DB replication in place; unplanned failover can lose unreplicated writes. Validate with drill |
 | Error rate | < 0.1% | ✅ ALB alarm monitoring |
-| Security | WAF > 95% block rate | ✅ WAF with 5 managed rules |
+| Security | WAF > 95% block rate | ✅ WAF web ACL with AWS managed rule groups |
 | Backups | Daily, 35-day retention | ✅ Aurora automated backups |
-| Monitoring | 20+ alarms | ✅ 22 alarms defined |
+| Monitoring | 20+ alarms | ✅ 53 alarm resources defined in Terraform (some gated) |
 
 ---
 

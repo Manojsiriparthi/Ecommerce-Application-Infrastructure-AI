@@ -366,8 +366,8 @@ aws guardduty list-findings \
 # Expected: empty FindingIds list
 
 # 5. Smoke test
-curl -I https://ecommerce-pip.com
-# Expected: HTTP/2 200
+curl -I http://<frontend-alb-hostname>/
+# Expected: HTTP 200
 ```
 
 ---

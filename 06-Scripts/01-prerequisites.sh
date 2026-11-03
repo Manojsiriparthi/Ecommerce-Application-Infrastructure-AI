@@ -7,7 +7,7 @@
 #   ./install-tools.sh
 #
 # The script asks which tools you want, then installs only those.
-# Supports Ubuntu 20.04 / 22.04 (Bastion, Jenkins EC2, local dev machine).
+# Supports Ubuntu and Amazon Linux for Nexus; other tool installers may be Ubuntu-only.
 #
 # Available tools:
 #   docker      — Container runtime
@@ -23,6 +23,7 @@
 #   prometheus  — Metrics collection (runs via Docker container)
 #   grafana     — Metrics dashboards (runs via Docker container)
 #   kind        — Local Kubernetes cluster (for testing only)
+#   nexus       — Nexus Repository Manager (native systemd service)
 #   jq          — JSON processor (lightweight, always useful)
 #   yq          — YAML processor (used by CI pipeline)
 #
@@ -48,8 +49,15 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 # ── OS check ─────────────────────────────────────────────────────────────────
-if ! grep -qi "ubuntu" /etc/os-release 2>/dev/null; then
-  warn "This script is designed for Ubuntu. Other distros may need adjustments."
+OS_ID="unknown"
+if [[ -r /etc/os-release ]]; then
+  . /etc/os-release
+  OS_ID="${ID:-unknown}"
+fi
+if [[ "$OS_ID" != "ubuntu" && "$OS_ID" != "amzn" ]]; then
+  warn "Detected OS '$OS_ID'. Nexus supports Ubuntu and Amazon Linux; other tool installers may need adjustments."
+else
+  info "Detected operating system: $PRETTY_NAME"
 fi
 
 # =============================================================================
@@ -83,19 +91,24 @@ echo ""
 echo -e "  ${BOLD}Code Quality (runs as Docker container):${NC}"
 echo "    sonarqube   — SAST analysis server (needs Docker)"
 echo ""
-echo -e "  ${BOLD}Monitoring (run as Docker containers):${NC}"
-echo "    prometheus  — Metrics collection (needs Docker)"
-echo "    grafana     — Dashboards (needs Docker)"
+echo -e "  ${BOLD}Monitoring (standalone Docker on this server):${NC}"
+echo "    prometheus  — Local metrics collection (needs Docker)"
+echo "    grafana     — Local dashboards (needs Docker)"
+echo ""
+echo -e "  ${BOLD}Artifact Repository:${NC}"
+echo "    nexus       — Nexus Repository Manager (ports 8083-8099)"
 echo ""
 echo -e "  ${BOLD}Local testing only:${NC}"
 echo "    kind        — Local Kubernetes cluster"
-echo "    argocd      — GitOps CD (Helm on EKS)"
 echo ""
 echo -e "${CYAN}Examples:${NC}"
 echo "  docker git                    → install Docker and Git only"
 echo "  java jenkins docker git       → Jenkins server setup"
 echo "  docker sonarqube              → SonarQube on this machine"
+echo "  nexus                         → Nexus Repository Manager"
 echo "  docker kubectl helm awscli    → EKS management machine"
+echo "  EKS ArgoCD: installed by 01-Infrastructure/modules/eks-addons"
+echo "  EKS monitoring: Terraform in 01-Infrastructure/environments/prod"
 echo ""
 
 # ── Read user input ───────────────────────────────────────────────────────────
@@ -134,6 +147,11 @@ selected() {
 }
 
 apt_update_done=false
+NEXUS_HOME="/opt/sonatype/nexus"
+NEXUS_DATA_DIR="/opt/sonatype/sonatype-work/nexus3"
+NEXUS_PORT=""
+GRAFANA_PASSWORD_FILE="/root/.grafana_admin_password"
+
 apt_update() {
   if [[ "$apt_update_done" == false ]]; then
     info "Updating apt package list..."
@@ -175,17 +193,32 @@ install_docker() {
     success "Docker already installed: $(docker --version)"
     return
   fi
-  apt_update
-  apt-get install -y -q ca-certificates curl gnupg lsb-release
-  install -m 0755 -d /etc/apt/keyrings
-  curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
-    | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-  chmod a+r /etc/apt/keyrings/docker.gpg
-  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-    https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
-    > /etc/apt/sources.list.d/docker.list
-  apt-get update -y -q
-  apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  case "$OS_ID" in
+    ubuntu)
+      apt_update
+      apt-get install -y -q ca-certificates curl gnupg lsb-release
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+      chmod a+r /etc/apt/keyrings/docker.gpg
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
+        https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update -y -q
+      apt-get install -y -q docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+      ;;
+    amzn)
+      if has_tool dnf; then
+        dnf install -y docker
+      else
+        amazon-linux-extras install docker -y
+      fi
+      ;;
+    *)
+      echo -e "${RED}Docker installation supports Ubuntu and Amazon Linux only (detected: $OS_ID).${NC}"
+      return 1
+      ;;
+  esac
   systemctl enable docker
   systemctl start docker
   # Add ubuntu/ec2-user to docker group so sudo is not needed
@@ -218,10 +251,167 @@ install_jenkins() {
   apt-get install -y -q jenkins
   systemctl enable jenkins
   systemctl start jenkins
-  JENKINS_PASS=$(cat /var/lib/jenkins/secrets/initialAdminPassword 2>/dev/null || echo "see /var/lib/jenkins/secrets/initialAdminPassword")
   success "Jenkins installed and started"
-  echo -e "  ${YELLOW}Initial admin password:${NC} $JENKINS_PASS"
   echo -e "  ${YELLOW}Access Jenkins at:${NC} http://$(curl -s http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || hostname -I | awk '{print $1}'):8080"
+}
+
+get_ec2_public_ip() {
+  local token
+  token=$(curl -fsS --max-time 2 -X PUT \
+    http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' 2>/dev/null || true)
+  [[ -n "$token" ]] || return 1
+  curl -fsS --max-time 2 \
+    -H "X-aws-ec2-metadata-token: $token" \
+    http://169.254.169.254/latest/meta-data/public-ipv4 2>/dev/null || return 1
+}
+
+nexus_port_available() {
+  if ss -H -ltn "sport = :$1" 2>/dev/null | grep -q .; then
+    return 1
+  fi
+  return 0
+}
+
+find_free_nexus_port() {
+  local port
+  for port in {8083..8099}; do
+    if nexus_port_available "$port"; then
+      printf '%s\n' "$port"
+      return 0
+    fi
+  done
+  return 1
+}
+
+set_nexus_property() {
+  local key="$1" value="$2" properties="$NEXUS_HOME/etc/nexus.properties"
+  if grep -q "^${key}=" "$properties"; then
+    sed -i "s|^${key}=.*|${key}=${value}|" "$properties"
+  else
+    printf '\n%s=%s\n' "$key" "$value" >> "$properties"
+  fi
+}
+
+install_nexus() {
+  header "Installing Nexus Repository Manager"
+  case "$OS_ID" in
+    ubuntu)
+      apt_update
+      apt-get install -y -q curl tar gzip openjdk-17-jre-headless iproute2
+      ;;
+    amzn)
+      if has_tool dnf; then
+        dnf install -y curl tar gzip java-17-amazon-corretto-headless iproute
+      else
+        yum install -y curl tar gzip java-17-amazon-corretto-headless iproute
+      fi
+      ;;
+    *)
+      echo -e "${RED}Nexus installation supports Ubuntu and Amazon Linux only (detected: $OS_ID).${NC}"
+      return 1
+      ;;
+  esac
+
+  if [[ ! -r /proc/meminfo ]]; then
+    warn "Could not check available memory. Nexus Repository works best with at least 4 GiB RAM."
+  else
+    local memory_kib
+    memory_kib=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
+    if (( memory_kib < 4194304 )); then
+      warn "This machine has less than 4 GiB RAM; Nexus may be slow or fail under load."
+    fi
+  fi
+
+  if systemctl is-active --quiet nexus; then
+    NEXUS_PORT=$(sed -n 's/^application-port=//p' "$NEXUS_HOME/etc/nexus.properties" 2>/dev/null | tail -n 1)
+    if [[ "$NEXUS_PORT" =~ ^[0-9]+$ ]] && (( NEXUS_PORT < 8080 || NEXUS_PORT > 8082 )); then
+      success "Nexus is already running on port $NEXUS_PORT"
+      return
+    fi
+    systemctl stop nexus
+  fi
+
+  if [[ ! -x "$NEXUS_HOME/bin/nexus" ]]; then
+    if [[ -e "$NEXUS_HOME" ]]; then
+      echo -e "${RED}Found an incomplete Nexus installation at $NEXUS_HOME; refusing to overwrite it.${NC}"
+      return 1
+    fi
+    local temp_dir extracted_dir
+    temp_dir=$(mktemp -d)
+    curl -fsSL https://download.sonatype.com/nexus/3/latest-unix.tar.gz \
+      -o "$temp_dir/nexus.tar.gz"
+    tar -xzf "$temp_dir/nexus.tar.gz" -C "$temp_dir"
+    extracted_dir=$(find "$temp_dir" -mindepth 1 -maxdepth 1 -type d -name 'nexus-*' -print -quit)
+    if [[ -z "$extracted_dir" ]]; then
+      rm -rf "$temp_dir"
+      echo -e "${RED}Could not find the Nexus installation directory in the downloaded archive.${NC}"
+      return 1
+    fi
+    mkdir -p "$(dirname "$NEXUS_HOME")"
+    mv "$extracted_dir" "$NEXUS_HOME"
+    rm -rf "$temp_dir"
+  fi
+
+  if ! id nexus &>/dev/null; then
+    useradd --system --home-dir "$NEXUS_DATA_DIR" --shell /sbin/nologin nexus
+  fi
+  mkdir -p "$NEXUS_DATA_DIR"
+  chown -R nexus:nexus /opt/sonatype
+
+  local configured_port
+  configured_port=$(sed -n 's/^application-port=//p' "$NEXUS_HOME/etc/nexus.properties" 2>/dev/null | tail -n 1)
+  if [[ "$configured_port" =~ ^[0-9]+$ ]] && (( configured_port >= 8083 && configured_port <= 8099 )) && nexus_port_available "$configured_port"; then
+    NEXUS_PORT="$configured_port"
+  else
+    NEXUS_PORT=$(find_free_nexus_port) || {
+      echo -e "${RED}No free Nexus port found between 8083 and 8099.${NC}"
+      return 1
+    }
+  fi
+
+  set_nexus_property application-port "$NEXUS_PORT"
+  set_nexus_property application-host "0.0.0.0"
+
+  local vmoptions="$NEXUS_HOME/bin/nexus.vmoptions"
+  if grep -q '^-Dkaraf.data=' "$vmoptions"; then
+    sed -i "s|^-Dkaraf.data=.*|-Dkaraf.data=$NEXUS_DATA_DIR|" "$vmoptions"
+  else
+    printf '\n-Dkaraf.data=%s\n' "$NEXUS_DATA_DIR" >> "$vmoptions"
+  fi
+  printf 'run_as_user="nexus"\n' > "$NEXUS_HOME/bin/nexus.rc"
+  chown -R nexus:nexus /opt/sonatype
+
+  cat > /etc/systemd/system/nexus.service <<EOF
+[Unit]
+Description=Nexus Repository Manager
+After=network.target
+
+[Service]
+Type=simple
+User=nexus
+Group=nexus
+LimitNOFILE=65536
+ExecStart=$NEXUS_HOME/bin/nexus run
+Restart=on-failure
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now nexus
+  success "Nexus Repository started on port $NEXUS_PORT"
+
+  local public_ip
+  public_ip=$(get_ec2_public_ip || true)
+  if [[ -n "$public_ip" ]]; then
+    echo -e "  ${YELLOW}URL:${NC} http://${public_ip}:${NEXUS_PORT}"
+  else
+    echo -e "  ${YELLOW}URL:${NC} http://<server-public-ip>:${NEXUS_PORT}"
+  fi
+  warn "Allow TCP port $NEXUS_PORT in the EC2 security group (preferably from your admin IP) and host firewall."
 }
 
 install_awscli() {
@@ -334,55 +524,13 @@ install_sonarqube() {
 }
 
 install_prometheus() {
-  header "Installing Prometheus"
-  echo -e "  ${YELLOW}Where do you want to install Prometheus?${NC}"
-  echo "    1) Docker container  (standalone server, not on Kubernetes)"
-  echo "    2) Helm on EKS       (production — installs kube-prometheus-stack)"
-  echo -ne "  Choice [1/2]: "
-  read -r prom_choice
-
-  if [[ "$prom_choice" == "2" ]]; then
-    # ── Helm on EKS ─────────────────────────────────────────────────────────
-    if ! has_tool helm; then
-      warn "Helm not found. Installing Helm first..."
-      install_helm
-    fi
-    if ! has_tool kubectl; then
-      warn "kubectl not found. Installing kubectl first..."
-      install_kubectl
-    fi
-    info "Adding prometheus-community Helm repo..."
-    helm repo add prometheus-community https://prometheus-community.github.io/helm-charts
-    helm repo update
-
-    info "Installing kube-prometheus-stack (Prometheus + Grafana + Alertmanager)..."
-    kubectl create namespace monitoring --dry-run=client -o yaml | kubectl apply -f -
-
-    helm upgrade --install kube-prometheus-stack prometheus-community/kube-prometheus-stack \
-      --namespace monitoring \
-      --set prometheus.prometheusSpec.retention=15d \
-      --set prometheus.prometheusSpec.resources.requests.memory=512Mi \
-      --set prometheus.prometheusSpec.resources.limits.memory=1Gi \
-      --set grafana.adminPassword=admin \
-      --set grafana.service.type=ClusterIP \
-      --set alertmanager.alertmanagerSpec.resources.requests.memory=128Mi \
-      --wait --timeout=5m
-
-    success "kube-prometheus-stack installed in namespace: monitoring"
-    echo -e "  ${YELLOW}Access Grafana:${NC}"
-    echo -e "    kubectl port-forward svc/kube-prometheus-stack-grafana 3000:80 -n monitoring"
-    echo -e "    Open: http://localhost:3000  |  admin / admin"
-    echo -e "  ${YELLOW}Access Prometheus:${NC}"
-    echo -e "    kubectl port-forward svc/kube-prometheus-stack-prometheus 9090:9090 -n monitoring"
-
-  else
-    # ── Docker container ─────────────────────────────────────────────────────
-    if ! has_tool docker; then
-      warn "Docker is required. Installing Docker first..."
-      install_docker
-    fi
-    mkdir -p /opt/prometheus
-    cat > /opt/prometheus/prometheus.yml << 'PROM_CONFIG'
+  header "Installing standalone Prometheus (Docker)"
+  if ! has_tool docker; then
+    warn "Docker is required. Installing Docker first..."
+    install_docker
+  fi
+  mkdir -p /opt/prometheus
+  cat > /opt/prometheus/prometheus.yml << 'PROM_CONFIG'
 global:
   scrape_interval: 15s
   evaluation_interval: 15s
@@ -397,116 +545,75 @@ scrape_configs:
       - targets: ["host.docker.internal:9100"]
 PROM_CONFIG
 
-    docker stop prometheus 2>/dev/null || true
-    docker rm   prometheus 2>/dev/null || true
+  docker stop prometheus 2>/dev/null || true
+  docker rm   prometheus 2>/dev/null || true
 
-    docker run -d \
-      --name prometheus \
-      --restart unless-stopped \
-      -p 9090:9090 \
-      -v /opt/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro \
-      prom/prometheus:latest \
-      --config.file=/etc/prometheus/prometheus.yml \
-      --storage.tsdb.retention.time=15d
+  docker run -d \
+    --name prometheus \
+    --restart unless-stopped \
+    -p 9090:9090 \
+    -v /opt/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro \
+    prom/prometheus:latest \
+    --config.file=/etc/prometheus/prometheus.yml \
+    --storage.tsdb.retention.time=15d
 
-    success "Prometheus container started → :9090"
-  fi
+  success "Standalone Prometheus container started → :9090"
 }
 
 install_grafana() {
-  header "Installing Grafana"
-  echo -e "  ${YELLOW}Where do you want to install Grafana?${NC}"
-  echo "    1) Docker container  (standalone server)"
-  echo "    2) Helm on EKS       (already included in kube-prometheus-stack)"
-  echo -ne "  Choice [1/2]: "
-  read -r graf_choice
-
-  if [[ "$graf_choice" == "2" ]]; then
-    info "Grafana is included in kube-prometheus-stack."
-    info "Select 'prometheus' and choose option 2 to install both together."
-  else
-    if ! has_tool docker; then
-      warn "Docker is required. Installing Docker first..."
-      install_docker
+  header "Installing standalone Grafana (Docker)"
+  if ! has_tool docker; then
+    warn "Docker is required. Installing Docker first..."
+    install_docker
+  fi
+  if ! has_tool openssl; then
+    case "$OS_ID" in
+      ubuntu)
+        apt_update
+        apt-get install -y -q openssl
+        ;;
+      amzn)
+        if has_tool dnf; then
+          dnf install -y openssl
+        else
+          yum install -y openssl
+        fi
+        ;;
+      *)
+        echo -e "${RED}OpenSSL is required to generate a Grafana password.${NC}"
+        return 1
+        ;;
+    esac
+  fi
+  if [[ ! -s "$GRAFANA_PASSWORD_FILE" ]]; then
+    local existing_password=""
+    if has_tool docker; then
+      existing_password=$(docker inspect grafana \
+        --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+        | sed -n 's/^GF_SECURITY_ADMIN_PASSWORD=//p' | head -n 1)
     fi
-    docker volume create grafana_data 2>/dev/null || true
-    docker stop grafana 2>/dev/null || true
-    docker rm   grafana 2>/dev/null || true
-
-    docker run -d \
-      --name grafana \
-      --restart unless-stopped \
-      -p 3000:3000 \
-      -v grafana_data:/var/lib/grafana \
-      -e GF_SECURITY_ADMIN_PASSWORD=admin \
-      -e GF_USERS_ALLOW_SIGN_UP=false \
-      grafana/grafana:latest
-
-    success "Grafana container started → :3000  |  admin / admin"
+    if [[ -n "$existing_password" ]]; then
+      printf '%s\n' "$existing_password" > "$GRAFANA_PASSWORD_FILE"
+    else
+      openssl rand -base64 32 > "$GRAFANA_PASSWORD_FILE"
+    fi
   fi
-}
+  chmod 600 "$GRAFANA_PASSWORD_FILE"
 
-install_kind() {
-  header "Installing kind (local Kubernetes)"
-  KIND_VERSION="v0.22.0"
-  curl -fsSL "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64" \
-    -o /usr/local/bin/kind
-  chmod +x /usr/local/bin/kind
-  success "kind $(kind --version) installed"
-}
+  docker volume create grafana_data 2>/dev/null || true
+  docker stop grafana 2>/dev/null || true
+  docker rm   grafana 2>/dev/null || true
 
-install_argocd() {
-  header "Installing ArgoCD (Helm on EKS)"
-  if ! has_tool helm; then
-    warn "Helm not found. Installing Helm first..."
-    install_helm
-  fi
-  if ! has_tool kubectl; then
-    warn "kubectl not found. Installing kubectl first..."
-    install_kubectl
-  fi
+  docker run -d \
+    --name grafana \
+    --restart unless-stopped \
+    -p 3000:3000 \
+    -v grafana_data:/var/lib/grafana \
+    -e "GF_SECURITY_ADMIN_PASSWORD=$(< "$GRAFANA_PASSWORD_FILE")" \
+    -e GF_USERS_ALLOW_SIGN_UP=false \
+    grafana/grafana:latest
 
-  info "Adding ArgoCD Helm repo..."
-  helm repo add argo https://argoproj.github.io/argo-helm
-  helm repo update
-
-  info "Creating argocd namespace..."
-  kubectl create namespace argocd --dry-run=client -o yaml | kubectl apply -f -
-
-  info "Installing ArgoCD via Helm (pinned to v2.10.5 / chart 6.7.3)..."
-  helm upgrade --install argocd argo/argo-cd \
-    --namespace argocd \
-    --version 6.7.3 \
-    --set configs.params."server\.insecure"=true \
-    --set server.service.type=ClusterIP \
-    --set server.autoscaling.enabled=false \
-    --set server.resources.requests.cpu=100m \
-    --set server.resources.requests.memory=128Mi \
-    --set server.resources.limits.cpu=500m \
-    --set server.resources.limits.memory=256Mi \
-    --set repoServer.resources.requests.cpu=100m \
-    --set repoServer.resources.requests.memory=128Mi \
-    --set redis.resources.requests.cpu=50m \
-    --set redis.resources.requests.memory=64Mi \
-    --wait --timeout=10m
-
-  success "ArgoCD installed in namespace: argocd"
-
-  # Get initial admin password
-  ARGO_PASS=$(kubectl -n argocd get secret argocd-initial-admin-secret \
-    -o jsonpath="{.data.password}" 2>/dev/null | base64 --decode || echo "not ready yet")
-
-  echo ""
-  echo -e "  ${YELLOW}Access ArgoCD UI:${NC}"
-  echo -e "    kubectl port-forward svc/argocd-server 8080:80 -n argocd"
-  echo -e "    Open: http://localhost:8080"
-  echo -e "  ${YELLOW}Username:${NC} admin"
-  echo -e "  ${YELLOW}Password:${NC} $ARGO_PASS"
-  echo ""
-  echo -e "  ${YELLOW}Apply the ArgoCD Application to watch your repo:${NC}"
-  echo -e "    kubectl apply -f 03-Kubernetes/argocd/ecommerce-app.yaml"
-  echo ""
-  echo -e "  ${YELLOW}After setup, every merge to main branch auto-deploys to EKS.${NC}"
+  success "Standalone Grafana container started → :3000  |  username: admin"
 }
 
 # =============================================================================
@@ -529,14 +636,14 @@ selected sonarqube   && install_sonarqube
 selected prometheus  && install_prometheus
 selected grafana     && install_grafana
 selected kind        && install_kind
-selected argocd      && install_argocd
+selected nexus       && install_nexus
 
 # =============================================================================
 # SUMMARY
 # =============================================================================
 header "Installation Summary"
 
-ALL_TOOLS="jq yq git docker awscli java jenkins kubectl helm terraform trivy sonarqube prometheus grafana kind argocd"
+ALL_TOOLS="jq yq git docker awscli java jenkins kubectl helm terraform trivy sonarqube prometheus grafana kind nexus"
 
 for tool in $ALL_TOOLS; do
   if selected "$tool"; then
@@ -549,11 +656,57 @@ for tool in $ALL_TOOLS; do
       prometheus) docker ps | grep -q prometheus && echo -e "  ${GREEN}✅ prometheus${NC} container running → :9090" || echo -e "  ${RED}❌ prometheus — check errors above${NC}" ;;
       grafana)    docker ps | grep -q grafana    && echo -e "  ${GREEN}✅ grafana${NC}    container running → :3000" || echo -e "  ${RED}❌ grafana    — check errors above${NC}" ;;
       trivy)      has_tool trivy      && echo -e "  ${GREEN}✅ trivy${NC}      Docker wrapper ready" || echo -e "  ${RED}❌ trivy      — check errors above${NC}" ;;
-      argocd)     kubectl get pods -n argocd 2>/dev/null | grep -q Running && echo -e "  ${GREEN}✅ argocd${NC}     running in namespace: argocd" || echo -e "  ${YELLOW}⏳ argocd${NC}     pods still starting, check: kubectl get pods -n argocd" ;;
+      nexus)      systemctl is-active --quiet nexus && echo -e "  ${GREEN}✅ nexus${NC}      running → :${NEXUS_PORT}" || echo -e "  ${RED}❌ nexus       — check errors above${NC}" ;;
       *)          has_tool "$tool"    && echo -e "  ${GREEN}✅ $tool${NC}" || echo -e "  ${RED}❌ $tool — check errors above${NC}" ;;
     esac
   fi
 done
+
+if selected jenkins || selected nexus || selected grafana; then
+  header "Initial Admin Credentials"
+  warn "These credentials are printed to this terminal. Do not capture this output in shared logs."
+
+  if selected jenkins; then
+    if [[ -s /var/lib/jenkins/secrets/initialAdminPassword ]]; then
+      echo -e "  ${YELLOW}Jenkins initial admin password:${NC} $(< /var/lib/jenkins/secrets/initialAdminPassword)"
+    else
+      echo -e "  ${YELLOW}Jenkins initial admin password:${NC} unavailable; check /var/lib/jenkins/secrets/initialAdminPassword"
+    fi
+  fi
+
+  if selected nexus; then
+    if systemctl is-active --quiet nexus; then
+      for attempt in {1..12}; do
+        [[ -s "$NEXUS_DATA_DIR/admin.password" ]] && break
+        sleep 5
+      done
+    fi
+    if [[ -s "$NEXUS_DATA_DIR/admin.password" ]]; then
+      echo -e "  ${YELLOW}Nexus initial admin password:${NC} $(< "$NEXUS_DATA_DIR/admin.password")"
+    else
+      echo -e "  ${YELLOW}Nexus initial admin password:${NC} not available yet; check $NEXUS_DATA_DIR/admin.password"
+    fi
+  fi
+
+  if selected grafana; then
+    if [[ -s "$GRAFANA_PASSWORD_FILE" ]]; then
+      echo -e "  ${YELLOW}Standalone Grafana admin password:${NC} $(< "$GRAFANA_PASSWORD_FILE")"
+    else
+      echo -e "  ${YELLOW}Standalone Grafana admin password:${NC} unavailable; check $GRAFANA_PASSWORD_FILE"
+    fi
+  fi
+fi
+
+header "Credential and Configuration Lookup"
+echo "Jenkins initial password: sudo cat /var/lib/jenkins/secrets/initialAdminPassword"
+echo "Nexus initial password:   sudo cat /opt/sonatype/sonatype-work/nexus3/admin.password"
+echo "Standalone Grafana password: sudo cat /root/.grafana_admin_password"
+echo "Standalone Prometheus config: sudo cat /opt/prometheus/prometheus.yml"
+echo "EKS Grafana password: kubectl -n monitoring get secret kube-prometheus-stack-grafana -o jsonpath='{.data.admin-password}' | base64 --decode; echo"
+echo "EKS ArgoCD password: kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 --decode; echo"
+echo "EKS ArgoCD application: kubectl apply -f 03-Kubernetes/argocd/ecommerce-app.yaml"
+echo "EKS monitoring stack: Terraform in 01-Infrastructure/environments/prod"
+echo "Prometheus has no password configured by this installer or the production EKS monitoring stack."
 
 echo ""
 echo -e "${BOLD}${GREEN}Done!${NC}"

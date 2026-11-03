@@ -13,11 +13,12 @@ This folder contains all documentation required for the project rubric. Start he
 05-Documents/
 │
 ├── README.md              ← You are here — start here
-├── mentor-signoff.md      ← Print and get signed FIRST (rubric item 1.8)
-├── architecture.md        ← Full system design + draw.io diagram prompt
-├── slo-sla.md             ← Service level objectives, RTO/RPO, 22 alarms list
-├── cost-model.md          ← Monthly cost ~$1,534/month (well under $5,000 budget)
-├── disaster-recovery.md   ← Step-by-step DR playbook — what to do when region fails
+├── architecture.md        ← System design, structure, diagram, draw.io prompt
+├── architecture-deep-dive.md ← Networking, ALBs, Gateway API, IRSA, secrets model
+├── slo-sla.md             ← Service level objectives, RTO/RPO targets, alarms
+├── cost-model.md          ← Monthly cost ~$1,545/month prod (under $5,000 budget)
+├── disaster-recovery.md   ← DR playbook, driven by 06-Scripts/05-dr-failover.sh
+├── diagrams/              ← Architecture diagram image used by architecture docs
 └── runbooks/
     ├── incident-response.md   ← What to do when something breaks (5 scenarios)
     ├── scaling-procedures.md  ← How to scale pods, nodes, Aurora, Redis
@@ -50,7 +51,7 @@ This folder contains all documentation required for the project rubric. Start he
 | 3. EKS 6+ tasks across 3 AZs | `01-Infrastructure/environments/prod/main.tf` | workers_desired=3, 14+ pods |
 | 4. ALB health checks + stickiness + logging | `03-Kubernetes/frontend/ingress.yaml` | annotations |
 | 5. Auto Scaling CPU/memory | `03-Kubernetes/*/hpa.yaml` + Cluster Autoscaler | 70% trigger |
-| 6. 20+ CloudWatch alarms | `01-Infrastructure/modules/monitoring/main.tf` | 22 alarms |
+| 6. 20+ CloudWatch alarms | `01-Infrastructure/modules/monitoring/main.tf` | 53 alarm resources (some gated by config) |
 | 7. CloudWatch Logs centralised | `01-Infrastructure/modules/security/main.tf` | log groups |
 | 8. EBS snapshots to S3 | `01-Infrastructure/modules/monitoring/main.tf` | DLM policy |
 | 9. Cross-region replication | `01-Infrastructure/modules/aurora/global-database.tf` | Global DB |
@@ -80,9 +81,9 @@ Internet → Route53 → WAF → External ALB → EKS → Internal ALB → Servi
 | Latency p99 | < 200ms | slo-sla.md |
 | RTO | < 2 minutes | slo-sla.md |
 | RPO | < 1 hour | slo-sla.md |
-| Monthly cost (prod) | ~$1,534 | cost-model.md |
+| Monthly cost (prod) | ~$1,545 | cost-model.md |
 | Monthly budget | $5,000 | cost-model.md |
-| CloudWatch alarms | 22 total | slo-sla.md + monitoring module |
+| CloudWatch alarms | 53 `aws_cloudwatch_metric_alarm` resources (some gated) | slo-sla.md + monitoring module |
 | EKS min nodes | 3 (prod) | prod.tfvars |
 | EKS max nodes | 10 (prod) | prod/main.tf |
 | Aurora backups | 35 days | aurora/variables.tf |

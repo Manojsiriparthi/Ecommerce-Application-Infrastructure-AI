@@ -3,8 +3,9 @@
 # pip-project-ecommerce — Application Deploy / Destroy
 # =============================================================================
 # USAGE:
-#   ./06-Scripts/02-deploy-app.sh              # interactive menu
-#   ./06-Scripts/02-deploy-app.sh prod us-east-1
+#   ./06-Scripts/04-deploy-app.sh                          # interactive menu
+#   ./06-Scripts/04-deploy-app.sh prod us-east-1 latest apply
+#   ./06-Scripts/04-deploy-app.sh prod us-east-1 latest destroy
 #
 # The script asks:
 #   1) Deploy   — build images (skip if already in ECR), push, deploy to EKS
@@ -54,31 +55,46 @@ if [[ -z "$ENV" ]]; then
   esac
 fi
 
-[[ -z "$REGION" ]] && REGION="${ENV == 'prod' ? 'us-east-1' : 'ap-south-1'}"
+if [[ -z "$REGION" ]]; then
+  case "$ENV" in
+    prod) REGION="us-east-1" ;;
+    *)    REGION="ap-south-1" ;;
+  esac
+fi
 
-# ── Ask action ────────────────────────────────────────────────────────────────
-echo ""
-echo -e "${YELLOW}Action:${NC}"
-echo "  1) Deploy   — build/push images → deploy to EKS"
-echo "  2) Destroy  — delete pods + ALBs (run BEFORE terraform destroy)"
-echo ""
-echo -ne "Choice [1/2]: "
-read -r action_choice
+# Non-interactive when the action is passed as the 4th argument (used by 05-dr-failover.sh)
+ACTION_ARG="${4:-}"
+if [[ -n "$ACTION_ARG" ]]; then
+  case "$ACTION_ARG" in
+    apply)   ACTION="deploy" ;;
+    destroy) ACTION="destroy" ;;
+    *) fail "Action must be 'apply' or 'destroy'" ;;
+  esac
+else
+  # ── Ask action ──────────────────────────────────────────────────────────────
+  echo ""
+  echo -e "${YELLOW}Action:${NC}"
+  echo "  1) Deploy   — build/push images → deploy to EKS"
+  echo "  2) Destroy  — delete pods + ALBs (run BEFORE terraform destroy)"
+  echo ""
+  echo -ne "Choice [1/2]: "
+  read -r action_choice
 
-case "$action_choice" in
-  1) ACTION="deploy"  ;;
-  2) ACTION="destroy" ;;
-  *) fail "Invalid choice" ;;
-esac
+  case "$action_choice" in
+    1) ACTION="deploy"  ;;
+    2) ACTION="destroy" ;;
+    *) fail "Invalid choice" ;;
+  esac
 
-echo ""
-echo -e "${BOLD}Environment : $ENV${NC}"
-echo -e "${BOLD}Region      : $REGION${NC}"
-echo -e "${BOLD}Action      : $ACTION${NC}"
-echo ""
-echo -ne "Confirm? [y/N]: "
-read -r confirm
-[[ "$confirm" != "y" && "$confirm" != "Y" ]] && { echo "Aborted."; exit 0; }
+  echo ""
+  echo -e "${BOLD}Environment : $ENV${NC}"
+  echo -e "${BOLD}Region      : $REGION${NC}"
+  echo -e "${BOLD}Action      : $ACTION${NC}"
+  echo ""
+  echo -ne "Confirm? [y/N]: "
+  read -r confirm
+  [[ "$confirm" != "y" && "$confirm" != "Y" ]] && { echo "Aborted."; exit 0; }
+fi
 
 # ── Shared setup ─────────────────────────────────────────────────────────────
 AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
@@ -214,42 +230,35 @@ if [[ "$ACTION" == "deploy" ]]; then
   # If we sed the source in place, the primary ARN gets burned in and a later
   # DR deploy silently re-applies the WRONG role (causes AssumeRoleWithWebIdentity
   # AccessDenied on DR pods, and any manual `kubectl annotate` gets overwritten).
-  SA_RENDERED="$K8S/secrets/serviceaccount.rendered.yaml"
+  SA_RENDERED="$K8S/platform/serviceaccount.rendered.yaml"
   if [[ -n "$IRSA_ROLE_ARN" ]]; then
     sed "s|<IRSA_ROLE_ARN>|${IRSA_ROLE_ARN}|g" \
-      "$K8S/secrets/serviceaccount.yaml" > "$SA_RENDERED"
+      "$K8S/platform/serviceaccount.yaml" > "$SA_RENDERED"
     info "  ServiceAccount role → $SERVICES_ROLE_NAME ($IRSA_ROLE_ARN)"
   else
     fail "Could not resolve IRSA role '$SERVICES_ROLE_NAME'. Is the IRSA module applied for region $REGION?"
   fi
 
-  # Patch ingresses — render to TEMP files so the SOURCE keeps its placeholders.
+  # Patch Gateway API manifests — render to TEMP files so the SOURCE keeps its placeholders.
   # CRITICAL for multi-region: subnet IDs are region-specific. If we sed the
   # source in place, the FIRST region's subnet IDs get burned into the file, and
   # a later deploy to the OTHER region re-applies those wrong (non-existent in
   # that region) subnet IDs → "InvalidSubnetID.NotFound" and the ALB never
   # provisions. The subnet vars ($PUB*/$PRIV*) are already queried per-region
   # via `--region "$REGION"` above, so rendering fresh each run stays correct.
-  EI="$K8S/frontend/ingress.rendered.yaml"
-  sed -e "s|<WAF_WEBACL_ARN>|${WAF_ARN}|g" \
-      -e "s|<LOGS_BUCKET_NAME>|${LOGS_BUCKET}|g" \
-      -e "s|<PUBLIC_SUBNET_ID_1>|${PUB1}|g" \
+  EI="$K8S/frontend/gateway.rendered.yaml"
+  sed -e "s|<PUBLIC_SUBNET_ID_1>|${PUB1}|g" \
       -e "s|<PUBLIC_SUBNET_ID_2>|${PUB2}|g" \
       -e "s|<PUBLIC_SUBNET_ID_3>|${PUB3}|g" \
-      "$K8S/frontend/ingress.yaml" > "$EI"
+      "$K8S/frontend/gateway.yaml" > "$EI"
 
-  II="$K8S/services/ingress-internal.rendered.yaml"
-  sed -e "s|<LOGS_BUCKET_NAME>|${LOGS_BUCKET}|g" \
-      -e "s|<PRIVATE_SUBNET_ID_1>|${PRIV1}|g" \
+  II="$K8S/services/gateway-internal.rendered.yaml"
+  sed -e "s|<PRIVATE_SUBNET_ID_1>|${PRIV1}|g" \
       -e "s|<PRIVATE_SUBNET_ID_2>|${PRIV2}|g" \
       -e "s|<PRIVATE_SUBNET_ID_3>|${PRIV3}|g" \
-      "$K8S/services/ingress-internal.yaml" > "$II"
+      "$K8S/services/gateway-internal.yaml" > "$II"
 
   info "  Ingress subnets ($REGION) → public: $PUB1,$PUB2,$PUB3 | private: $PRIV1,$PRIV2,$PRIV3"
-
-  # Fix SecretProviderClass env path (dev → prod)
-  sed -i "s|/dev/db/|/prod/db/|g;s|/dev/app/|/prod/app/|g;s|/dev/redis/|/prod/redis/|g" \
-    "$K8S/secrets/secretproviderclass-db.yaml" 2>/dev/null || true
 
   success "All placeholders patched"
 
@@ -259,7 +268,6 @@ if [[ "$ACTION" == "deploy" ]]; then
   kubectl apply -f "$K8S/namespace.yaml"
   # Apply the RENDERED ServiceAccount (has the correct per-region role ARN baked in)
   kubectl apply -f "$SA_RENDERED"
-  kubectl apply -f "$K8S/secrets/secretproviderclass-db.yaml"
 
   # Check if ConfigMap already exists with a real internal ALB DNS
   # (re-deploy scenario — don't clobber a working value with "pending")
@@ -294,13 +302,27 @@ if [[ "$ACTION" == "deploy" ]]; then
     kubectl apply -f "$K8S/services/$SVC/service.yaml"
     kubectl apply -f "$K8S/services/$SVC/deployment.yaml"
   done
-  kubectl apply -f "$II"   # rendered internal ingress (region-correct private subnets)
+  kubectl apply -f "$II"   # rendered internal Gateway (region-correct private subnets)
 
   # ── Do NOT deploy frontend yet — wait for internal ALB first (Phase 6b) ──
   # Frontend pod reads INTERNAL_API_URL from ConfigMap at startup.
   # We need the real ALB DNS in ConfigMap BEFORE the frontend pod starts.
   kubectl apply -f "$K8S/frontend/service.yaml"
-  kubectl apply -f "$EI"  # rendered external ingress (region-correct public subnets)
+  kubectl apply -f "$EI"  # rendered external Gateway (region-correct public subnets)
+
+  # Admin ALB (Cognito, Terraform-managed): bind each admin Service's pods into its target group.
+  # Target group ARNs are published to SSM by modules/monitoring-access. Missing optional tools
+  # (e.g. Kubeshark when disabled) just skip with a warning instead of failing the deploy.
+  TGB_RENDERED="$K8S/admin/target-group-bindings.rendered.yaml"
+  sed -e "s|__TG_ARN_ARGOCD__|$(ssm admin/tg-arn/argocd)|g" \
+      -e "s|__TG_ARN_GRAFANA__|$(ssm admin/tg-arn/grafana)|g" \
+      -e "s|__TG_ARN_PROMETHEUS__|$(ssm admin/tg-arn/prometheus)|g" \
+      -e "s|__TG_ARN_KIBANA__|$(ssm admin/tg-arn/kibana)|g" \
+      -e "s|__TG_ARN_KUBECOST__|$(ssm admin/tg-arn/kubecost)|g" \
+      -e "s|__TG_ARN_GOLDILOCKS__|$(ssm admin/tg-arn/goldilocks)|g" \
+      -e "s|__TG_ARN_KUBESHARK__|$(ssm admin/tg-arn/kubeshark)|g" \
+      "$K8S/admin/target-group-bindings.yaml" > "$TGB_RENDERED"
+  kubectl apply -f "$TGB_RENDERED" || warn "Some admin TargetGroupBindings failed (is a tool disabled?)"
 
   success "Backend manifests applied — waiting for internal ALB before starting frontend"
 
@@ -325,10 +347,10 @@ if [[ "$ACTION" == "deploy" ]]; then
   #   THEN start the frontend pod so it picks up the correct value on first boot.
   wait_alb() {
     local NAME="$1" DNS="" MAX=40
-    info "  Waiting for ingress/$NAME to get an ALB hostname (max ~$(( MAX * 15 ))s)..." >&2
+    info "  Waiting for gateway/$NAME to get an ALB hostname (max ~$(( MAX * 15 ))s)..." >&2
     for i in $(seq 1 $MAX); do
-      DNS=$(kubectl get ingress "$NAME" -n ecommerce \
-        -o jsonpath='{.status.loadBalancer.ingress[0].hostname}' 2>/dev/null || echo "")
+      DNS=$(kubectl get gateway "$NAME" -n ecommerce \
+        -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || echo "")
       [[ -n "$DNS" ]] && { echo "$DNS"; return 0; }
       echo -n "  [$i/$MAX] waiting..." >&2; sleep 15; echo "" >&2
     done
@@ -336,8 +358,8 @@ if [[ "$ACTION" == "deploy" ]]; then
     return 1
   }
 
-  EXT_ALB=$(wait_alb "frontend-external-ingress") || warn "External ALB not ready after timeout"
-  INT_ALB=$(wait_alb "services-internal-ingress")  || warn "Internal ALB not ready after timeout"
+  EXT_ALB=$(wait_alb "frontend-gateway") || warn "External ALB not ready after timeout"
+  INT_ALB=$(wait_alb "services-internal-gateway")  || warn "Internal ALB not ready after timeout"
 
   [[ -n "$EXT_ALB" ]] && success "External ALB: $EXT_ALB" || true
   [[ -n "$INT_ALB" ]] && success "Internal ALB: $INT_ALB" || true
@@ -459,21 +481,13 @@ if [[ "$ACTION" == "deploy" ]]; then
           success "Route53 A-record created: $DOMAIN → $EXT_ALB" || \
           warn "Route53 A-record update failed (zone may not exist yet)"
 
-        # Update ingress with cert ARN for HTTPS
+        # TODO: HTTPS on the Gateway needs a LoadBalancerConfiguration listener
+        # (certificateArn + HTTPS listener). Not automated yet — see Gateway manifests.
         CERT_ARN=$(aws ssm get-parameter \
           --name "/${PROJECT}/${ENV}/acm/certificate-arn" \
           --region "$REGION" --query Parameter.Value --output text 2>/dev/null || echo "")
-
-        if [[ -n "$CERT_ARN" && "$CERT_ARN" != "None" ]]; then
-          kubectl annotate ingress frontend-external-ingress \
-            -n ecommerce \
-            "alb.ingress.kubernetes.io/certificate-arn=${CERT_ARN}" \
-            "alb.ingress.kubernetes.io/listen-ports=[{\"HTTP\": 80}, {\"HTTPS\": 443}]" \
-            "alb.ingress.kubernetes.io/ssl-redirect=443" \
-            --overwrite 2>/dev/null && \
-            success "HTTPS enabled with ACM cert" || \
-            warn "Could not update ingress annotations"
-        fi
+        [[ -n "$CERT_ARN" && "$CERT_ARN" != "None" ]] && \
+          warn "ACM cert found but HTTPS is not wired to the Gateway yet"
       else
         warn "Route53 hosted zone not found for $DOMAIN — run terraform apply first"
       fi
@@ -490,8 +504,8 @@ if [[ "$ACTION" == "deploy" ]]; then
   kubectl get pods -n ecommerce
 
   echo ""
-  echo -e "${BOLD}Ingresses:${NC}"
-  kubectl get ingress -n ecommerce
+  echo -e "${BOLD}Gateways:${NC}"
+  kubectl get gateway,httproute -n ecommerce
 
   echo ""
   echo -e "${BOLD}${GREEN}╔══════════════════════════════════════╗${NC}"
@@ -524,11 +538,14 @@ if [[ "$ACTION" == "destroy" ]]; then
   aws eks update-kubeconfig --name "$CLUSTER_NAME" --region "$REGION" 2>/dev/null || \
     warn "Could not update kubeconfig — continuing anyway"
 
-  # Step 1: Delete Ingresses first — this tells ALB controller to delete the ALBs
+  # Step 1: Delete Gateways first — this tells ALB controller to delete the ALBs
   echo ""
-  info "Step 1: Deleting Ingresses (triggers ALB deletion in AWS)..."
-  kubectl delete ingress --all -n ecommerce --timeout=120s 2>/dev/null || true
-  kubectl delete ingress --all -n default --timeout=60s   2>/dev/null || true
+  info "Step 1: Deleting Gateways (triggers ALB deletion in AWS)..."
+  kubectl delete httproute --all -n ecommerce --timeout=60s 2>/dev/null || true
+  kubectl delete gateway --all -n ecommerce --timeout=120s 2>/dev/null || true
+  kubectl delete gateway --all -n default --timeout=60s   2>/dev/null || true
+  kubectl delete targetgroupconfiguration --all -n ecommerce --timeout=60s 2>/dev/null || true
+  kubectl delete loadbalancerconfiguration --all -n ecommerce --timeout=60s 2>/dev/null || true
   echo "Waiting 60s for ALBs to be deleted by AWS..."
   sleep 60
 
