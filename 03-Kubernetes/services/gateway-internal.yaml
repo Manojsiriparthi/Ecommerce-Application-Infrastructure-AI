@@ -235,6 +235,19 @@ spec:
       backendRefs:
         - name: payment-service
           port: 4005
+    # FIX: notification-service exposes /api/notifications/* not /internal/notifications
+    # Route both the direct event endpoint and the SNS subscription endpoint.
+    # Other services call notification-service via ClusterIP DNS directly (not via this ALB),
+    # but these routes are needed for SNS HTTP subscription confirmations from AWS.
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /api/notifications
+      backendRefs:
+        - name: notification-service
+          port: 4006
+    # Keep /internal/notifications as an alias for backward compatibility
+    # (SNS subscription ARN may already point to this path)
     - matches:
         - path:
             type: PathPrefix

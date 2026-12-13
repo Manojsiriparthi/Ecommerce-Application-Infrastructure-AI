@@ -43,13 +43,18 @@ spec:
           value: "/pip-project-ecommerce/prod"
 
         # Service-to-service URLs — ClusterIP DNS (no ALB hop needed for internal calls)
-        # order-service calls payment-service and notification-service directly by
+        # order-service calls payment-service, notification-service, and user-service directly by
         # Kubernetes DNS name — faster than going through the internal ALB.
         - name: PAYMENT_SERVICE_URL
           value: "http://payment-service.ecommerce.svc.cluster.local:4005"
 
         - name: NOTIFICATION_SERVICE_URL
           value: "http://notification-service.ecommerce.svc.cluster.local:4006"
+
+        # FIX: USER_SERVICE_URL was missing — order-service calls /internal/users/:id
+        # to fetch user contact details when publishing ORDER_CONFIRMED SNS events.
+        - name: USER_SERVICE_URL
+          value: "http://user-service.ecommerce.svc.cluster.local:4001"
 
         resources:
           requests:

@@ -42,6 +42,12 @@ spec:
         - name: SECRETS_PREFIX
           value: "/pip-project-ecommerce/prod"
 
+        # FIX: USER_SERVICE_URL was missing — payment-service calls /internal/users/:id
+        # to fetch user contact details before publishing PAYMENT_SUCCESS SNS events.
+        # Without this it falls back to localhost:4001 which always fails in-cluster.
+        - name: USER_SERVICE_URL
+          value: "http://user-service.ecommerce.svc.cluster.local:4001"
+
         # Redis (idempotency keys) host and port are loaded from SSM at startup (see SECRETS_PREFIX)
 
         resources:
