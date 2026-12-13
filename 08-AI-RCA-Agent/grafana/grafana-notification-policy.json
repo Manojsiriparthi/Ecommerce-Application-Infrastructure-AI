@@ -1,0 +1,30 @@
+{
+  "_comment": "Grafana notification policy — routes alerts to the AI RCA agent based on severity label. Import via Grafana API: POST /api/v1/provisioning/policies",
+  "receiver": "grafana-default-email",
+  "group_by": ["grafana_folder", "alertname"],
+  "routes": [
+    {
+      "receiver": "AI RCA Agent",
+      "object_matchers": [
+        ["severity", "=~", "critical|high"]
+      ],
+      "continue": true,
+      "group_wait": "30s",
+      "group_interval": "5m",
+      "repeat_interval": "4h"
+    },
+    {
+      "receiver": "AI RCA Agent",
+      "object_matchers": [
+        ["severity", "=~", "warning|medium"]
+      ],
+      "continue": false,
+      "group_wait": "1m",
+      "group_interval": "10m",
+      "repeat_interval": "12h"
+    }
+  ],
+  "group_wait": "45s",
+  "group_interval": "5m",
+  "repeat_interval": "4h"
+}

@@ -1,0 +1,121 @@
+# =============================================================================
+# Sample Prometheus Alert Rules
+# =============================================================================
+# These rules demonstrate the label conventions the RCA agent expects.
+# Key labels for severity classification:
+#   severity: critical | warning | info
+#   env:      prod | staging | dev
+#   service:  the affected service name (used for Jira ticket routing)
+# =============================================================================
+
+groups:
+  # ---------------------------------------------------------------------------
+  # EKS / Kubernetes alerts
+  # ---------------------------------------------------------------------------
+  - name: kubernetes.rules
+    rules:
+      - alert: PodCrashLooping
+        expr: rate(kube_pod_container_status_restarts_total[5m]) * 60 > 1
+        for: 5m
+        labels:
+          severity: critical
+          env: "{{ $labels.namespace | regexReplaceAll `^(prod|staging|dev).*` `$1` }}"
+          service: "{{ $labels.pod }}"
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash-looping"
+          description: "Pod {{ $labels.namespace }}/{{ $labels.pod }} has restarted {{ $value }} times per minute for 5 minutes."
+          runbook_url: "https://runbooks.your-org.com/pod-crash-looping"
+
+      - alert: DeploymentReplicasMismatch
+        expr: kube_deployment_spec_replicas != kube_deployment_status_available_replicas
+        for: 10m
+        labels:
+          severity: warning
+          env: "{{ $labels.namespace }}"
+          service: "{{ $labels.deployment }}"
+        annotations:
+          summary: "Deployment {{ $labels.deployment }} has fewer replicas than expected"
+          description: "Deployment {{ $labels.namespace }}/{{ $labels.deployment }}: expected {{ $value }} replicas but fewer are available."
+
+      - alert: NodeNotReady
+        expr: kube_node_status_condition{condition="Ready",status="true"} == 0
+        for: 5m
+        labels:
+          severity: critical
+          env: prod
+          service: "kubernetes-node"
+        annotations:
+          summary: "Kubernetes node {{ $labels.node }} is not ready"
+          description: "Node {{ $labels.node }} has been NotReady for 5 minutes."
+
+  # ---------------------------------------------------------------------------
+  # Application / service alerts
+  # ---------------------------------------------------------------------------
+  - name: application.rules
+    rules:
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(http_requests_total{status=~"5.."}[5m])) by (job, namespace)
+          /
+          sum(rate(http_requests_total[5m])) by (job, namespace)
+          > 0.05
+        for: 5m
+        labels:
+          severity: critical
+          env: "{{ $labels.namespace }}"
+          service: "{{ $labels.job }}"
+        annotations:
+          summary: "High HTTP 5xx error rate on {{ $labels.job }}"
+          description: "Error rate is {{ $value | humanizePercentage }} on {{ $labels.job }} in {{ $labels.namespace }}."
+
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95, 
+            sum(rate(http_request_duration_seconds_bucket[5m])) by (job, le, namespace)
+          ) > 2
+        for: 10m
+        labels:
+          severity: warning
+          env: "{{ $labels.namespace }}"
+          service: "{{ $labels.job }}"
+        annotations:
+          summary: "High p95 latency on {{ $labels.job }}"
+          description: "p95 latency is {{ $value }}s on {{ $labels.job }} (threshold: 2s)."
+
+      - alert: ServiceDown
+        expr: up == 0
+        for: 2m
+        labels:
+          severity: critical
+          env: "{{ $labels.namespace | default `unknown` }}"
+          service: "{{ $labels.job }}"
+        annotations:
+          summary: "Service {{ $labels.job }} is down"
+          description: "Scrape target {{ $labels.job }} / {{ $labels.instance }} has been down for 2 minutes."
+
+  # ---------------------------------------------------------------------------
+  # Database (Aurora / RDS) alerts
+  # ---------------------------------------------------------------------------
+  - name: database.rules
+    rules:
+      - alert: DatabaseConnectionsHigh
+        expr: aws_rds_database_connections_average > 150
+        for: 5m
+        labels:
+          severity: warning
+          env: prod
+          service: aurora-postgres
+        annotations:
+          summary: "RDS connection count is high"
+          description: "RDS instance {{ $labels.dbinstance_identifier }} has {{ $value }} connections (threshold: 150)."
+
+      - alert: DatabaseCPUHigh
+        expr: aws_rds_cpuutilization_average > 80
+        for: 10m
+        labels:
+          severity: critical
+          env: prod
+          service: aurora-postgres
+        annotations:
+          summary: "RDS CPU utilization is very high"
+          description: "RDS instance {{ $labels.dbinstance_identifier }} CPU is {{ $value }}% (threshold: 80%)."

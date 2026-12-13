@@ -1,0 +1,15 @@
+{
+  "_comment": "Import this in Grafana → Alerting → Contact Points → New contact point (Webhook type). Replace the url field with terraform output grafana_webhook_url",
+  "name": "AI RCA Agent",
+  "type": "webhook",
+  "settings": {
+    "url": "RCA_AGENT_WEBHOOK_URL",
+    "httpMethod": "POST",
+    "username": "",
+    "password": "",
+    "authorization_scheme": "",
+    "authorization_credentials": "",
+    "max_alerts": 10
+  },
+  "disableResolveMessage": true
+}
