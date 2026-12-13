@@ -53,8 +53,7 @@ spec:
 
   # ── Source: where ArgoCD reads the desired state ───────────────────────────
   source:
-    # Replace with your actual GitHub repo URL
-    repoURL: "https://github.com/<GITHUB_ORG>/<REPO>.git"
+    repoURL: "https://github.com/Manojsiriparthi/Ecommerce-Application-Infrastructure-AI.git"
 
     # ArgoCD watches this branch.
     # Jenkins CI merges to main → ArgoCD detects the change → deploys.
@@ -70,7 +69,7 @@ spec:
       recurse: true
       exclude: |
         argocd/**
-        db/**
+        **/*.rendered.yaml
 
   # ── Destination: where ArgoCD deploys to ──────────────────────────────────
   destination:

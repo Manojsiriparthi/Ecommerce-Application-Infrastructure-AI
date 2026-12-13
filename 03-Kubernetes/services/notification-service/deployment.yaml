@@ -8,7 +8,10 @@ metadata:
     tier: backend
 spec:
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   replicas: 1
   selector:
     matchLabels:
@@ -41,6 +44,11 @@ spec:
         # SSM prefix. notification-service has no DB — it loads SNS_TOPIC_ARN and SES_FROM_EMAIL from SSM.
         - name: SECRETS_PREFIX
           value: "/pip-project-ecommerce/prod"
+
+        # Enable SMS notifications via SNS (set to "true" to activate)
+        # Leave as "false" until SNS sandbox is lifted (AWS requires production SMS access request)
+        - name: SNS_SMS_ENABLED
+          value: "false"
 
         resources:
           requests:
