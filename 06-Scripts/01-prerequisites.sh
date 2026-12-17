@@ -14,7 +14,8 @@
 #   ✅ jq               (JSON processor)
 #   ✅ yq               (YAML processor)
 #   ✅ git              (version control)
-#   ✅ trivy            (container vulnerability scanner)
+#   ✅ Trivy            (container vulnerability scanner)
+#   ✅ SonarQube        (SAST — runs as Docker container on port 9000)
 #
 # USAGE:
 #   chmod +x 06-Scripts/01-prerequisites.sh
@@ -60,7 +61,7 @@ echo "  ║                                                    ║"
 echo "  ║   Installing:                                      ║"
 echo "  ║     Java 21 · Jenkins · Docker · kubectl           ║"
 echo "  ║     Helm · Terraform · AWS CLI · jq · yq           ║"
-echo "  ║     git · Trivy                                    ║"
+echo "  ║     git · Trivy · SonarQube                        ║"
 echo "  ╚════════════════════════════════════════════════════╝"
 echo -e "${NC}"
 
@@ -347,6 +348,89 @@ else
 fi
 
 # =============================================================================
+# 11. SONARQUBE (Docker container)
+# =============================================================================
+header "11. SonarQube Community Edition (Docker container — port 9000)"
+
+# SonarQube needs Elasticsearch inside — requires kernel tweaks
+CURRENT_MAP=$(sysctl -n vm.max_map_count 2>/dev/null || echo "0")
+if [[ "$CURRENT_MAP" -lt 524288 ]]; then
+  info "Setting vm.max_map_count=524288 (required by SonarQube Elasticsearch)..."
+  sysctl -w vm.max_map_count=524288
+  # Persist across reboots
+  grep -q "vm.max_map_count" /etc/sysctl.conf \
+    && sed -i "s/.*vm.max_map_count.*/vm.max_map_count=524288/" /etc/sysctl.conf \
+    || echo "vm.max_map_count=524288" >> /etc/sysctl.conf
+fi
+
+CURRENT_FILE=$(sysctl -n fs.file-max 2>/dev/null || echo "0")
+if [[ "$CURRENT_FILE" -lt 131072 ]]; then
+  sysctl -w fs.file-max=131072
+  grep -q "fs.file-max" /etc/sysctl.conf \
+    && sed -i "s/.*fs.file-max.*/fs.file-max=131072/" /etc/sysctl.conf \
+    || echo "fs.file-max=131072" >> /etc/sysctl.conf
+fi
+
+# Check if already running
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -q "^sonarqube$"; then
+  SONAR_STATUS=$(docker inspect sonarqube --format '{{.State.Status}}' 2>/dev/null || echo "unknown")
+  skip "SonarQube container (status: ${SONAR_STATUS})"
+else
+  # Remove stopped container if exists
+  docker rm -f sonarqube 2>/dev/null || true
+
+  info "Creating Docker volumes for SonarQube..."
+  docker volume create sonarqube_data       2>/dev/null || true
+  docker volume create sonarqube_logs       2>/dev/null || true
+  docker volume create sonarqube_extensions 2>/dev/null || true
+
+  info "Pulling SonarQube Community image..."
+  docker pull sonarqube:community
+
+  info "Starting SonarQube container..."
+  docker run -d \
+    --name sonarqube \
+    --restart unless-stopped \
+    -p 9000:9000 \
+    -e SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true \
+    -v sonarqube_data:/opt/sonarqube/data \
+    -v sonarqube_logs:/opt/sonarqube/logs \
+    -v sonarqube_extensions:/opt/sonarqube/extensions \
+    sonarqube:community
+
+  # Wait for SonarQube to be healthy (it takes ~2 minutes)
+  info "Waiting for SonarQube to become healthy (up to 3 minutes)..."
+  SONAR_READY=false
+  for i in $(seq 1 36); do
+    HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+      http://localhost:9000/api/system/status 2>/dev/null || echo "000")
+    if [[ "$HTTP_CODE" == "200" ]]; then
+      STATUS=$(curl -s http://localhost:9000/api/system/status \
+        | grep -o '"status":"[^"]*"' | cut -d'"' -f4 || echo "")
+      if [[ "$STATUS" == "UP" ]]; then
+        SONAR_READY=true
+        break
+      fi
+    fi
+    echo -n "  [$i/36] waiting (HTTP ${HTTP_CODE})..."
+    sleep 5
+    echo ""
+  done
+
+  if [[ "$SONAR_READY" == true ]]; then
+    success "SonarQube is UP and healthy"
+  else
+    warn "SonarQube container started but not yet healthy — it may still be initialising"
+    warn "Check status: curl http://localhost:9000/api/system/status"
+  fi
+
+  PUBLIC_IP=$(get_public_ip)
+  success "SonarQube URL: http://${PUBLIC_IP}:9000"
+  info "Default credentials — username: admin  password: admin"
+  info "You will be prompted to change the password on first login"
+fi
+
+# =============================================================================
 # VERIFY — check every tool is working
 # =============================================================================
 header "Verification — all tools"
@@ -366,18 +450,19 @@ check() {
   fi
 }
 
-check "java"      "java -version 2>&1 | head -1"
-check "jenkins"   "systemctl is-active jenkins && echo 'active (running)'"
-check "docker"    "docker --version"
-check "compose"   "docker compose version"
-check "kubectl"   "kubectl version --client --short 2>/dev/null | head -1"
-check "helm"      "helm version --short"
-check "terraform" "terraform version | head -1"
-check "aws"       "aws --version"
-check "jq"        "jq --version"
-check "yq"        "yq --version"
-check "git"       "git --version"
-check "trivy"     "trivy --version | head -1"
+check "java"       "java -version 2>&1 | head -1"
+check "jenkins"    "systemctl is-active jenkins && echo 'active (running)'"
+check "docker"     "docker --version"
+check "compose"    "docker compose version"
+check "kubectl"    "kubectl version --client --short 2>/dev/null | head -1"
+check "helm"       "helm version --short"
+check "terraform"  "terraform version | head -1"
+check "aws"        "aws --version"
+check "jq"         "jq --version"
+check "yq"         "yq --version"
+check "git"        "git --version"
+check "trivy"      "trivy --version | head -1"
+check "sonarqube"  "docker ps --format '{{.Names}}' | grep -q '^sonarqube$' && echo 'container running → :9000'"
 
 echo ""
 
@@ -399,17 +484,24 @@ echo -e "${BOLD}Jenkins:${NC}"
 echo -e "  URL:              http://${PUBLIC_IP}:8080"
 echo -e "  Initial password: sudo cat /var/lib/jenkins/secrets/initialAdminPassword"
 echo ""
+echo -e "${BOLD}SonarQube:${NC}"
+echo -e "  URL:              http://${PUBLIC_IP}:9000"
+echo -e "  Username:         admin"
+echo -e "  Password:         admin  (change on first login)"
+echo -e "  Token for Jenkins: SonarQube → My Account → Security → Generate Token"
+echo ""
 echo -e "${BOLD}Next steps:${NC}"
 echo -e "  1. ${CYAN}Log out and back in${NC} (or run: newgrp docker) — Docker group takes effect"
-echo -e "  2. Open Jenkins: http://${PUBLIC_IP}:8080"
-echo -e "  3. Install suggested plugins in Jenkins"
-echo -e "  4. Set Terraform env vars:"
+echo -e "  2. Open Jenkins:   http://${PUBLIC_IP}:8080"
+echo -e "  3. Open SonarQube: http://${PUBLIC_IP}:9000  (wait ~2 min for first start)"
+echo -e "  4. Install suggested plugins in Jenkins"
+echo -e "  5. Set Terraform env vars:"
 echo -e "     ${CYAN}export TF_VAR_db_master_password=\"YourPassword123\"${NC}"
 echo -e "     ${CYAN}export TF_VAR_jwt_secret=\"your-jwt-secret-min-32-chars\"${NC}"
 echo -e "     ${CYAN}export TF_VAR_internal_service_key=\"your-key-min-32-chars\"${NC}"
 echo -e "     ${CYAN}export TF_VAR_redis_auth_token=\"your-redis-token-min-16\"${NC}"
-echo -e "  5. Verify AWS role:  ${CYAN}aws sts get-caller-identity${NC}"
-echo -e "  6. Run Terraform:    ${CYAN}./06-Scripts/03-terraform.sh dev ap-south-1 apply${NC}"
+echo -e "  6. Verify AWS role:  ${CYAN}aws sts get-caller-identity${NC}"
+echo -e "  7. Run Terraform:    ${CYAN}./06-Scripts/03-terraform.sh dev ap-south-1 apply${NC}"
 echo ""
 echo -e "${BOLD}${GREEN}Done!${NC}"
 echo ""
