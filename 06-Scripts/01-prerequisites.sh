@@ -50,7 +50,21 @@ skip()    { echo -e "${YELLOW}[SKIP]${NC}    $1 already installed — skipping";
 [[ -r /etc/os-release ]] || fail "/etc/os-release not found — this script requires Ubuntu"
 . /etc/os-release
 [[ "${ID:-}" == "ubuntu" ]] || fail "This script supports Ubuntu only (detected: ${ID:-unknown})"
-info "OS: $PRETTY_NAME"
+info "OS: $PRETTY_NAME (${VERSION_CODENAME:-unknown})"
+
+# Jenkins LTS repo officially supports these Ubuntu codenames.
+# If running a newer Ubuntu (e.g. resolute/24.10), fall back to noble (24.04) for Jenkins repo.
+UBUNTU_CODENAME="${VERSION_CODENAME:-noble}"
+JENKINS_REPO_CODENAME="$UBUNTU_CODENAME"
+case "$UBUNTU_CODENAME" in
+  focal|jammy|noble) ;;   # officially supported — use as-is
+  *)
+    warn "Ubuntu '$UBUNTU_CODENAME' is not an LTS release."
+    warn "Jenkins/Docker repos may not have packages for it."
+    warn "Falling back to 'noble' (24.04 LTS) for apt repo entries."
+    JENKINS_REPO_CODENAME="noble"
+    ;;
+esac
 
 # ── Banner ────────────────────────────────────────────────────────────────────
 clear
@@ -153,7 +167,7 @@ else
       | gpg --dearmor -o /usr/share/keyrings/adoptium.gpg
     echo "deb [signed-by=/usr/share/keyrings/adoptium.gpg] \
       https://packages.adoptium.net/artifactory/deb \
-      $(lsb_release -cs) main" \
+      ${JENKINS_REPO_CODENAME} main" \
       > /etc/apt/sources.list.d/adoptium.list
     APT_UPDATED=false   # force re-update after adding new repo
     apt_install temurin-21-jdk
@@ -181,11 +195,15 @@ header "4. Jenkins (LTS)"
 if systemctl is-active --quiet jenkins 2>/dev/null; then
   skip "Jenkins (already running)"
 else
-  info "Adding Jenkins LTS repository..."
-  curl -fsSL https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key \
-    | tee /usr/share/keyrings/jenkins-keyring.asc > /dev/null
+  info "Adding Jenkins LTS repository (jenkins.io-2026.key)..."
 
-  echo "deb [signed-by=/usr/share/keyrings/jenkins-keyring.asc] \
+  # Official Jenkins key URL as of 2025 — replaces jenkins.io-2023.key
+  # Source: https://www.jenkins.io/doc/book/installing/linux/
+  install -m 0755 -d /etc/apt/keyrings
+  wget -qO /etc/apt/keyrings/jenkins-keyring.asc \
+    https://pkg.jenkins.io/debian-stable/jenkins.io-2026.key
+
+  echo "deb [signed-by=/etc/apt/keyrings/jenkins-keyring.asc] \
     https://pkg.jenkins.io/debian-stable binary/" \
     > /etc/apt/sources.list.d/jenkins.list
 
@@ -195,13 +213,12 @@ else
   systemctl enable jenkins
   systemctl start jenkins
 
-  # Wait for Jenkins to fully start
+  # Wait for Jenkins to fully start (up to 60s)
   info "Waiting for Jenkins to start (up to 60s)..."
   for i in $(seq 1 12); do
     systemctl is-active --quiet jenkins && break
-    echo -n "  [$i/12] waiting..."
+    echo "  [$i/12] waiting..."
     sleep 5
-    echo ""
   done
 
   systemctl is-active --quiet jenkins \
@@ -227,7 +244,7 @@ else
   chmod a+r /etc/apt/keyrings/docker.gpg
 
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] \
-    https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+    https://download.docker.com/linux/ubuntu ${JENKINS_REPO_CODENAME} stable" \
     > /etc/apt/sources.list.d/docker.list
 
   APT_UPDATED=false
@@ -300,7 +317,7 @@ else
     | gpg --dearmor -o /usr/share/keyrings/hashicorp-archive-keyring.gpg
 
   echo "deb [signed-by=/usr/share/keyrings/hashicorp-archive-keyring.gpg] \
-    https://apt.releases.hashicorp.com $(lsb_release -cs) main" \
+    https://apt.releases.hashicorp.com ${JENKINS_REPO_CODENAME} main" \
     > /etc/apt/sources.list.d/hashicorp.list
 
   APT_UPDATED=false
@@ -339,7 +356,7 @@ else
 
   echo "deb [signed-by=/usr/share/keyrings/trivy.gpg] \
     https://aquasecurity.github.io/trivy-repo/deb \
-    $(lsb_release -cs) main" \
+    ${JENKINS_REPO_CODENAME} main" \
     > /etc/apt/sources.list.d/trivy.list
 
   APT_UPDATED=false
