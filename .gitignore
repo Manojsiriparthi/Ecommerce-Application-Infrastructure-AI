@@ -21,3 +21,22 @@ override.tf.json
 # Rendered K8s manifests (deploy script fills placeholders into these temp
 # files per-region; the source .yaml keeps its <PLACEHOLDER> tokens).
 **/*.rendered.yaml
+
+# Node.js — never commit node_modules or build output
+**/node_modules/
+node_modules/
+**/dist/
+**/.next/
+**/coverage/
+*.log
+npm-debug.log*
+
+# Lambda build artifacts (Terraform packages these at deploy time)
+08-AI-RCA-Agent/terraform/.build/
+
+# OS / editor
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

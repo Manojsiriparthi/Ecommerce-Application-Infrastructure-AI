@@ -28,7 +28,7 @@ variable "project_name" {
 variable "jira_project_key" {
   description = "Jira project key where tickets will be created (e.g. OPS, INFRA, INC)"
   type        = string
-  default     = "OPS"
+  default     = "KAN"
 }
 
 variable "jira_type" {

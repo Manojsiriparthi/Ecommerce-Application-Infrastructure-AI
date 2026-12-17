@@ -49,8 +49,8 @@ resource "aws_secretsmanager_secret_version" "jira_placeholder" {
 
   # Placeholder — REPLACE with real values after deployment
   secret_string = jsonencode({
-    jira_base_url     = "https://your-org.atlassian.net"
-    jira_email        = "your-service-account@your-org.com"
+    jira_base_url     = "https://manojsiriparthi03.atlassian.net"
+    jira_email        = "manojsiriparthi03@gmail.com"
     jira_api_token    = "REPLACE_WITH_REAL_API_TOKEN"
     jira_project_key  = var.jira_project_key
   })
